@@ -1,0 +1,61 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import {
+  uploadDocuments,
+  listDocuments,
+  getDocument,
+  downloadDocument,
+  deleteDocument,
+  reviewDocument
+} from '../controllers/documentController.js';
+import { authenticate, requireRole } from '../middleware/auth.js';
+import { validate } from '../middleware/validate.js';
+import { uploadLimiter } from '../middleware/rateLimiter.js';
+import { uploadMiddleware } from '../middleware/upload.js';
+
+const router = Router();
+
+const listQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(10),
+  search: z.string().trim().max(120).optional().default(''),
+  status: z.enum(['all', 'pending', 'processing', 'passed', 'review', 'rejected', '']).optional().default(''),
+  type: z.string().trim().max(60).optional().default(''),
+  from: z.string().trim().max(40).optional().default(''),
+  to: z.string().trim().max(40).optional().default(''),
+  sort: z
+    .enum(['uploaded_at_desc', 'uploaded_at_asc', 'name_asc', 'name_desc', 'status_asc'])
+    .optional()
+    .default('uploaded_at_desc')
+});
+
+const idParamSchema = z.object({
+  id: z.string().trim().min(1).max(100)
+});
+
+const reviewBodySchema = z.object({
+  decision: z.enum(['passed', 'rejected']),
+  comment: z.string().trim().max(500).optional().default('')
+});
+
+router.use(authenticate);
+
+router.post(
+  '/upload',
+  uploadLimiter,
+  uploadMiddleware.array('files', 5),
+  uploadDocuments
+);
+
+router.get('/', validate({ query: listQuerySchema }), listDocuments);
+router.get('/:id', validate({ params: idParamSchema }), getDocument);
+router.get('/:id/download', validate({ params: idParamSchema }), downloadDocument);
+router.delete('/:id', validate({ params: idParamSchema }), deleteDocument);
+router.post(
+  '/:id/review',
+  requireRole('reviewer', 'admin'),
+  validate({ params: idParamSchema, body: reviewBodySchema }),
+  reviewDocument
+);
+
+export default router;
