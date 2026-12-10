@@ -13,6 +13,7 @@ import auditLogRoutes from './routes/auditLogs.js';
 import notificationRoutes from './routes/notifications.js';
 import userRoutes from './routes/users.js';
 import searchRoutes from './routes/search.js';
+import mockRecordRoutes from './routes/mockRecords.js';
 
 initSchema();
 
@@ -37,7 +38,8 @@ app.use(
       }
       return callback(new Error('Origin not allowed by CORS'));
     },
-    credentials: true
+    credentials: true,
+    exposedHeaders: ['X-Page-Number', 'X-Total-Pages']
   })
 );
 
@@ -62,6 +64,7 @@ app.use('/api/audit-logs', auditLogRoutes);
 app.use('/api/notifications', notificationRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/search', searchRoutes);
+app.use('/api/mock-records', mockRecordRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

@@ -1,43 +1,58 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { PDFParse } from 'pdf-parse';
-import Tesseract from 'tesseract.js';
 import db from '../../database/database.js';
 import { UPLOADS_ROOT } from '../middleware/upload.js';
 import { writeAuditLog } from './auditService.js';
 import { createNotification, notifyPrivilegedReviewers } from './notificationService.js';
+import { extractDocumentMetadata } from './metadataExtractionService.js';
+import { runEnhancedOcr } from './ocrService.js';
+import { runOfficialFormatValidation } from './formatValidationService.js';
+import { matchAgainstMockDatabase } from './mockRecordService.js';
 
 // Simple in-process asynchronous job queue
 const jobQueue = [];
 let isWorkerRunning = false;
 
 /**
- * Extracts plain text from PDF (pdf-parse) or Image (tesseract.js OCR).
+ * Extracts text, bounding-box lines, and OCR quality metrics using the upgraded multi-attempt pipeline.
  */
-export async function extractDocumentText(filePath, mimeType) {
+export async function extractDocumentTextWithMetrics(filePath, mimeType) {
   try {
-    if (mimeType === 'application/pdf') {
-      const buffer = await fs.readFile(filePath);
-      const parser = new PDFParse({ data: buffer });
-      try {
-        const data = await parser.getText();
-        return (data?.text || '').trim();
-      } finally {
-        await parser.destroy?.();
-      }
-    }
-
-    if (mimeType === 'image/jpeg' || mimeType === 'image/png') {
-      const { data } = await Tesseract.recognize(filePath, 'eng');
-      return (data?.text || '').trim();
-    }
-
-    return '';
+    const res = await runEnhancedOcr(filePath, mimeType);
+    return {
+      text: res.text || '',
+      rawOcrConfidence: res.ocrConfidence ?? null,
+      pageCount: res.pageCount || 1,
+      engineUsed: res.engineUsed || null,
+      variantUsed: res.variantUsed || null,
+      lines: res.lines || [],
+      quality: res.quality || null,
+      forensics: res.forensics || null,
+      attempts: res.attempts || []
+    };
   } catch (err) {
     console.warn('[Text Extraction Warning]:', err?.message || err);
-    return '';
+    return {
+      text: '',
+      rawOcrConfidence: null,
+      pageCount: 1,
+      engineUsed: 'error',
+      variantUsed: null,
+      lines: [],
+      quality: null,
+      forensics: null,
+      attempts: []
+    };
   }
+}
+
+/**
+ * Extracts plain text from PDF or Image.
+ */
+export async function extractDocumentText(filePath, mimeType) {
+  const { text } = await extractDocumentTextWithMetrics(filePath, mimeType);
+  return text;
 }
 
 /**
@@ -199,26 +214,159 @@ async function processDocumentScreening(documentId, actorUserId) {
   db.prepare(`UPDATE documents SET status = 'processing' WHERE id = ?`).run(documentId);
 
   const filePath = path.join(UPLOADS_ROOT, docRow.stored_name);
-  const extractedText = await extractDocumentText(filePath, docRow.mime_type);
+  const ocrResult = await extractDocumentTextWithMetrics(filePath, docRow.mime_type);
+  const extractedText = ocrResult.text;
+  const rawOcrConfidence = ocrResult.rawOcrConfidence;
+
+  const metadataResult = await extractDocumentMetadata({
+    extractedText,
+    ocrLines: ocrResult.lines,
+    originalName: docRow.original_name,
+    rawOcrConfidence
+  });
+  const effectiveDocType = metadataResult.documentType || docRow.doc_type;
+
+  // Dual Verification Check 1: Independent Official Format Validation
+  const formatValidation = runOfficialFormatValidation({
+    extractedText,
+    metadataResult,
+    ocrLines: ocrResult.lines,
+    ocrResult
+  });
+
+  // Dual Verification Check 2: Independent Mock Database Record Matching
+  const mockMatch = matchAgainstMockDatabase({
+    metadataResult
+  });
 
   let evaluation = null;
   try {
-    evaluation = await screenWithGemini(extractedText, docRow.doc_type, docRow.original_name);
+    evaluation = await screenWithGemini(extractedText, effectiveDocType, docRow.original_name);
   } catch (err) {
     console.warn('[Gemini Fallback]:', err?.message || err);
   }
 
   if (!evaluation) {
-    evaluation = screenWithRuleFallback(extractedText, docRow.doc_type, docRow.original_name);
+    evaluation = screenWithRuleFallback(extractedText, effectiveDocType, docRow.original_name);
   }
+
+  // Propagate Check 1 format / tampering issues into review findings (never conflate missing mock record with fake)
+  if (
+    formatValidation.status === 'FORMAT MISMATCH' ||
+    formatValidation.status === 'SUSPICIOUS' ||
+    formatValidation.status === 'INCOMPLETE' ||
+    formatValidation.status === 'MANUAL REVIEW REQUIRED'
+  ) {
+    evaluation.status = 'review';
+    evaluation.confidenceScore = Math.min(evaluation.confidenceScore, formatValidation.confidenceScore);
+    for (const inv of formatValidation.invalidFormatFields || []) {
+      evaluation.findings.push({
+        issue: `Format validation (${inv.field}): ${inv.reason}`,
+        severity: formatValidation.status === 'SUSPICIOUS' ? 'critical' : 'high'
+      });
+    }
+    for (const li of formatValidation.layoutIssues || []) {
+      evaluation.findings.push({
+        issue: `Layout/Format issue: ${li}`,
+        severity: formatValidation.status === 'SUSPICIOUS' ? 'critical' : 'medium'
+      });
+    }
+    for (const sig of formatValidation.tamperingIndicators?.signals || []) {
+      evaluation.findings.push({
+        issue: `Tampering indicator: ${sig}`,
+        severity: formatValidation.tamperingIndicators?.riskLevel === 'high' ? 'critical' : 'high'
+      });
+    }
+  } else if (formatValidation.status === 'UNKNOWN DOCUMENT') {
+    evaluation.status = 'review';
+    evaluation.confidenceScore = Math.min(evaluation.confidenceScore, formatValidation.confidenceScore);
+    if (!evaluation.findings.some((f) => f.issue.toLowerCase().includes('minimal') || f.issue.toLowerCase().includes('unrecognized'))) {
+      evaluation.findings.push({
+        issue: 'Document type could not be classified cleanly — manual review required.',
+        severity: 'medium'
+      });
+    }
+  }
+
+  // Propagate Check 2 DETAILS MISMATCH (when record exists but details conflict at high OCR confidence)
+  if (mockMatch.detailStatus === 'DETAILS MISMATCH') {
+    evaluation.status = 'review';
+    evaluation.findings.push({
+      issue: mockMatch.explanation || 'Mock database record details mismatch detected.',
+      severity: 'high'
+    });
+  }
+
+  if (
+    rawOcrConfidence !== null &&
+    rawOcrConfidence < 55 &&
+    !evaluation.findings.some((f) => f.issue.toLowerCase().includes('ocr') || f.issue.toLowerCase().includes('unreadable'))
+  ) {
+    evaluation.findings.push({
+      issue: `Low OCR scan clarity (${rawOcrConfidence}%) — manual verification recommended`,
+      severity: 'high'
+    });
+    evaluation.confidenceScore = Math.min(evaluation.confidenceScore, 68);
+    evaluation.status = 'review';
+  }
+
+  const lowConfFields = (metadataResult.fields || []).filter((f) => f.status === 'low_confidence');
+  if (lowConfFields.length > 0) {
+    evaluation.findings.push({
+      issue: `Uncertain OCR recognition on ${lowConfFields.map((f) => f.label).join(', ')} — Needs Review`,
+      severity: 'medium'
+    });
+    evaluation.status = 'review';
+  }
+
+  // Clean clear screening summary separating format validation from mock DB match
+  evaluation.summary = `${formatValidation.summary} Mock DB Check: ${mockMatch.existenceStatus}${
+    mockMatch.existenceStatus === 'RECORD FOUND' ? ` (${mockMatch.detailStatus})` : ''
+  }.`;
 
   const screenedAt = new Date().toISOString();
   const existing = db.prepare('SELECT id FROM screening_results WHERE document_id = ?').get(documentId);
+  const screeningResultId = existing ? existing.id : `scr-${crypto.randomUUID()}`;
+  const metadataJson = JSON.stringify({
+    category: metadataResult.category,
+    documentType: metadataResult.documentType,
+    classificationConfidence: metadataResult.classificationConfidence,
+    extractionConfidence: metadataResult.extractionConfidence,
+    ocrQuality: metadataResult.ocrQuality,
+    pageCount: ocrResult.pageCount || 1,
+    engineUsed: ocrResult.engineUsed,
+    variantUsed: ocrResult.variantUsed,
+    qualityMetrics: ocrResult.quality,
+    forensics: ocrResult.forensics || null,
+    attempts: ocrResult.attempts,
+    fields: metadataResult.fields,
+    fieldsMap: metadataResult.fieldsMap,
+    extractedLines: (ocrResult.lines || []).slice(0, 120).map((l) => ({
+      text: String(l.text || '').trim(),
+      confidence: Number(Number(l.confidence || 0).toFixed(2)),
+      page: l.page || 1
+    }))
+  });
+  const formatValidationJson = JSON.stringify(formatValidation);
+  const mockMatchJson = JSON.stringify(mockMatch);
 
   if (existing) {
     db.prepare(`
       UPDATE screening_results
-      SET status = ?, confidence_score = ?, extracted_text = ?, findings = ?, summary = ?, screened_at = ?
+      SET status = ?,
+          confidence_score = ?,
+          extracted_text = ?,
+          findings = ?,
+          summary = ?,
+          detected_category = ?,
+          detected_doc_type = ?,
+          extraction_confidence = ?,
+          extracted_metadata = ?,
+          format_validation_status = ?,
+          format_validation_json = ?,
+          mock_match_status = ?,
+          mock_match_json = ?,
+          screened_at = ?
       WHERE document_id = ?
     `).run(
       evaluation.status,
@@ -226,26 +374,93 @@ async function processDocumentScreening(documentId, actorUserId) {
       extractedText,
       JSON.stringify(evaluation.findings),
       evaluation.summary,
+      metadataResult.category,
+      metadataResult.documentType,
+      metadataResult.extractionConfidence,
+      metadataJson,
+      formatValidation.status,
+      formatValidationJson,
+      mockMatch.detailStatus === 'DETAILS MATCH' || mockMatch.detailStatus === 'DETAILS MISMATCH'
+        ? mockMatch.detailStatus
+        : mockMatch.existenceStatus,
+      mockMatchJson,
       screenedAt,
       documentId
     );
   } else {
     db.prepare(`
-      INSERT INTO screening_results (id, document_id, status, confidence_score, extracted_text, findings, summary, screened_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO screening_results (
+        id, document_id, status, confidence_score, extracted_text, findings, summary,
+        detected_category, detected_doc_type, extraction_confidence, extracted_metadata,
+        format_validation_status, format_validation_json, mock_match_status, mock_match_json, screened_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      `scr-${crypto.randomUUID()}`,
+      screeningResultId,
       documentId,
       evaluation.status,
       evaluation.confidenceScore,
       extractedText,
       JSON.stringify(evaluation.findings),
       evaluation.summary,
+      metadataResult.category,
+      metadataResult.documentType,
+      metadataResult.extractionConfidence,
+      metadataJson,
+      formatValidation.status,
+      formatValidationJson,
+      mockMatch.detailStatus === 'DETAILS MATCH' || mockMatch.detailStatus === 'DETAILS MISMATCH'
+        ? mockMatch.detailStatus
+        : mockMatch.existenceStatus,
+      mockMatchJson,
       screenedAt
     );
   }
 
-  db.prepare(`UPDATE documents SET status = ? WHERE id = ?`).run(evaluation.status, documentId);
+  // Persist normalized dual verification history rows
+  db.prepare(`
+    INSERT INTO format_validation_results (
+      id, document_id, screening_result_id, status, document_category, document_type,
+      confidence_score, checks_json, summary, validated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    `fv-${crypto.randomUUID()}`,
+    documentId,
+    screeningResultId,
+    formatValidation.status,
+    formatValidation.documentCategory,
+    formatValidation.documentType,
+    formatValidation.confidenceScore,
+    formatValidationJson,
+    formatValidation.summary,
+    screenedAt
+  );
+
+  db.prepare(`
+    INSERT INTO mock_match_results (
+      id, document_id, screening_result_id, mock_record_id, existence_status, detail_status,
+      matched_fields, explanation, disclaimer, matched_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    `mm-${crypto.randomUUID()}`,
+    documentId,
+    screeningResultId,
+    mockMatch.mockRecordId || null,
+    mockMatch.existenceStatus,
+    mockMatch.detailStatus,
+    JSON.stringify(mockMatch.matchedFields || []),
+    mockMatch.explanation,
+    mockMatch.disclaimer,
+    screenedAt
+  );
+
+  db.prepare(`UPDATE documents SET status = ?, doc_type = ? WHERE id = ?`).run(
+    evaluation.status,
+    effectiveDocType,
+    documentId
+  );
 
   writeAuditLog({
     userId: actorUserId || docRow.owner_id,
@@ -254,8 +469,13 @@ async function processDocumentScreening(documentId, actorUserId) {
     targetId: documentId,
     metadata: {
       originalName: docRow.original_name,
+      detectedCategory: metadataResult.category,
+      detectedDocType: metadataResult.documentType,
+      extractionConfidence: metadataResult.extractionConfidence,
+      formatValidationStatus: formatValidation.status,
+      mockExistenceStatus: mockMatch.existenceStatus,
+      mockDetailStatus: mockMatch.detailStatus,
       status: evaluation.status,
-      confidenceScore: evaluation.confidenceScore,
       findingsCount: evaluation.findings.length
     }
   });

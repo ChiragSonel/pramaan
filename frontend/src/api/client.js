@@ -113,6 +113,13 @@ export function normalizeDocument(doc) {
     uploadDate: uploaded.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
     uploadTime: uploaded.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     confidenceScore: doc.screening?.confidenceScore ?? null,
+    detectedCategory: doc.screening?.detectedCategory || 'General',
+    detectedDocType: doc.screening?.detectedDocType || doc.docType || 'General Document',
+    extractionConfidence: doc.screening?.extractionConfidence ?? null,
+    extractedMetadata: doc.screening?.metadata || null,
+    formatValidation: doc.screening?.formatValidation || null,
+    mockDatabaseMatch: doc.screening?.mockDatabaseMatch || null,
+    pageCount: doc.screening?.metadata?.pageCount || 1,
     rawText: doc.screening?.extractedText || '',
     summary: doc.screening?.summary || '',
     findings,
@@ -121,7 +128,8 @@ export function normalizeDocument(doc) {
     extractedInfo: {
       name: doc.ownerName || 'Applicant',
       email: doc.ownerEmail || 'N/A',
-      documentType: doc.docType || 'General Document',
+      documentType: doc.screening?.detectedDocType || doc.docType || 'General Document',
+      category: doc.screening?.detectedCategory || 'General',
       mimeType: doc.mimeType || 'application/pdf',
       confidence: doc.screening?.confidenceScore !== undefined ? `${doc.screening.confidenceScore}%` : 'Pending'
     },
@@ -165,6 +173,25 @@ export const api = {
     getById: (id) => apiFetch(`/api/documents/${encodeURIComponent(id)}`),
     download: (id, originalName) =>
       downloadFile(`/api/documents/${encodeURIComponent(id)}/download`, originalName || 'document.pdf'),
+    fetchPreviewPage: async (id, page = 1) => {
+      const token = getAuthToken();
+      const res = await fetch(
+        apiUrl(`/api/documents/${encodeURIComponent(id)}/preview?page=${encodeURIComponent(page)}`),
+        {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          credentials: 'include'
+        }
+      );
+      if (!res.ok) {
+        throw new Error(`Preview failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      return {
+        url: URL.createObjectURL(blob),
+        page: Number(res.headers.get('X-Page-Number') || page || 1),
+        totalPages: Number(res.headers.get('X-Total-Pages') || 1)
+      };
+    },
     delete: (id) => apiFetch(`/api/documents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     review: (id, decision, comment = '') =>
       apiFetch(`/api/documents/${encodeURIComponent(id)}/review`, {
@@ -216,5 +243,19 @@ export const api = {
   },
   search: {
     query: (q) => apiFetch(`/api/search?q=${encodeURIComponent(q)}`)
+  },
+  mockRecords: {
+    list: (params = {}) => {
+      const clean = {};
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== null && v !== '') clean[k] = String(v);
+      }
+      const qs = new URLSearchParams(clean).toString();
+      return apiFetch(`/api/mock-records${qs ? `?${qs}` : ''}`);
+    },
+    create: (payload) => apiFetch('/api/mock-records', { method: 'POST', body: JSON.stringify(payload) }),
+    update: (id, payload) =>
+      apiFetch(`/api/mock-records/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+    delete: (id) => apiFetch(`/api/mock-records/${encodeURIComponent(id)}`, { method: 'DELETE' })
   }
 };

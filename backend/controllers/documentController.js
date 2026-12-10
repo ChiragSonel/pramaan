@@ -10,6 +10,7 @@ import { UPLOADS_ROOT } from '../middleware/upload.js';
 import { writeAuditLog } from '../services/auditService.js';
 import { createNotification } from '../services/notificationService.js';
 import { enqueueScreening } from '../services/screeningService.js';
+import { renderPdfPagePreview } from '../services/ocrService.js';
 
 function getDocumentWithDetails(docId) {
   const docRow = db
@@ -249,6 +250,68 @@ export async function downloadDocument(req, res, next) {
     });
 
     res.download(filePath, docRow.original_name);
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function viewDocumentFile(req, res, next) {
+  try {
+    const docRow = db.prepare('SELECT * FROM documents WHERE id = ?').get(req.params.id);
+    if (!docRow) {
+      throw new AppError('Document not found', 404, 'DOCUMENT_NOT_FOUND');
+    }
+    if (!isPrivileged(req.user) && docRow.owner_id !== req.user.id) {
+      throw new AppError('You do not have permission to view this document', 403, 'FORBIDDEN');
+    }
+
+    const filePath = path.join(UPLOADS_ROOT, docRow.stored_name);
+    await fs.access(filePath).catch(() => {
+      throw new AppError('Stored file not found on disk', 404, 'FILE_MISSING');
+    });
+
+    res.setHeader('Content-Type', docRow.mime_type || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(docRow.original_name)}"`);
+    res.sendFile(filePath);
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function previewDocumentPage(req, res, next) {
+  try {
+    const docRow = db.prepare('SELECT * FROM documents WHERE id = ?').get(req.params.id);
+    if (!docRow) {
+      throw new AppError('Document not found', 404, 'DOCUMENT_NOT_FOUND');
+    }
+    if (!isPrivileged(req.user) && docRow.owner_id !== req.user.id) {
+      throw new AppError('You do not have permission to view this document', 403, 'FORBIDDEN');
+    }
+
+    const filePath = path.join(UPLOADS_ROOT, docRow.stored_name);
+    await fs.access(filePath).catch(() => {
+      throw new AppError('Stored file not found on disk', 404, 'FILE_MISSING');
+    });
+
+    if (docRow.mime_type === 'image/jpeg' || docRow.mime_type === 'image/png') {
+      res.setHeader('Content-Type', docRow.mime_type);
+      res.setHeader('Content-Disposition', 'inline');
+      res.setHeader('X-Page-Number', '1');
+      res.setHeader('X-Total-Pages', '1');
+      return res.sendFile(filePath);
+    }
+
+    if (docRow.mime_type === 'application/pdf') {
+      const requestedPage = Math.max(1, Number(req.query.page || 1) || 1);
+      const rendered = await renderPdfPagePreview(filePath, requestedPage);
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Content-Disposition', 'inline');
+      res.setHeader('X-Page-Number', String(rendered.page));
+      res.setHeader('X-Total-Pages', String(rendered.pageCount));
+      return res.send(rendered.buffer);
+    }
+
+    throw new AppError('Preview unavailable for this file format', 400, 'UNSUPPORTED_PREVIEW');
   } catch (err) {
     next(err);
   }

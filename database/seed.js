@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import db from './database.js';
 import { initSchema } from './schema.js';
+import { seedMockTeamRecords } from './seedMockRecords.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -381,6 +382,8 @@ async function seed() {
     1,
     daysAgoIso(5, 11, 0)
   );
+
+  seedMockTeamRecords({ createdBy: adminId });
 
   console.log('PRAMAAN database seeded successfully.');
   console.log('  Admin: officer.ankit@pramaan.gov.in / Admin@123');

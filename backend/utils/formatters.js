@@ -73,6 +73,21 @@ export function serializeDocument(docRow, screeningRow = null, reviewRows = [], 
           extractedText: screeningRow.extracted_text,
           findings,
           summary: screeningRow.summary,
+          detectedCategory: screeningRow.detected_category || 'General',
+          detectedDocType: screeningRow.detected_doc_type || docRow.doc_type || 'General Document',
+          extractionConfidence:
+            screeningRow.extraction_confidence !== null && screeningRow.extraction_confidence !== undefined
+              ? screeningRow.extraction_confidence
+              : null,
+          metadata: safeJsonParse(screeningRow.extracted_metadata, null),
+          formatValidation: (() => {
+            const parsed = safeJsonParse(screeningRow.format_validation_json, null);
+            return parsed && parsed.status ? parsed : null;
+          })(),
+          mockDatabaseMatch: (() => {
+            const parsed = safeJsonParse(screeningRow.mock_match_json, null);
+            return parsed && parsed.existenceStatus ? parsed : null;
+          })(),
           screenedAt: screeningRow.screened_at
         }
       : null,

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Download,
   ArrowLeft,
@@ -9,11 +9,55 @@ import {
   CheckCircle2,
   XCircle,
   Check,
-  Copy,
   RefreshCw,
-  FileText
+  FileText,
+  ChevronLeft,
+  ChevronRight,
+  Loader2,
+  ShieldCheck,
+  Database,
+  QrCode,
+  Info
 } from 'lucide-react';
 import { api, normalizeDocument } from '../api/client';
+
+function formatFieldConfidence(conf) {
+  if (conf === null || conf === undefined || Number.isNaN(Number(conf))) return null;
+  const num = Number(conf);
+  return num <= 1 ? Math.round(num * 100) : Math.round(num);
+}
+
+function getFormatBadgeClass(status) {
+  switch (status) {
+    case 'FORMAT CONSISTENT':
+      return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+    case 'FORMAT MISMATCH':
+    case 'SUSPICIOUS':
+      return 'bg-rose-50 text-rose-700 border-rose-200';
+    case 'INCOMPLETE':
+    case 'MANUAL REVIEW REQUIRED':
+      return 'bg-amber-50 text-amber-800 border-amber-200';
+    case 'UNKNOWN DOCUMENT':
+    default:
+      return 'bg-slate-100 text-slate-700 border-slate-200';
+  }
+}
+
+function getMockBadgeClass(status) {
+  switch (status) {
+    case 'RECORD FOUND':
+    case 'DETAILS MATCH':
+      return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+    case 'DETAILS MISMATCH':
+      return 'bg-rose-50 text-rose-700 border-rose-200';
+    case 'RECORD NOT FOUND':
+      return 'bg-blue-50 text-blue-700 border-blue-200';
+    case 'INSUFFICIENT DATA':
+    case 'DATABASE CHECK UNAVAILABLE':
+    default:
+      return 'bg-amber-50 text-amber-800 border-amber-200';
+  }
+}
 
 export default function ResultsView({
   selectedDoc,
@@ -24,27 +68,87 @@ export default function ResultsView({
   showToast,
   onReviewDecision
 }) {
-  const [viewMode, setViewMode] = useState('preview');
   const [zoomLevel, setZoomLevel] = useState(100);
-  const [copied, setCopied] = useState(false);
   const [reviewComment, setReviewComment] = useState('');
   const [liveDoc, setLiveDoc] = useState(selectedDoc || recentDocuments[0] || null);
+
+  // Original uploaded document / PDF page preview state
+  const [currentPage, setCurrentPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const [previewUrl, setPreviewUrl] = useState(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState('');
+  const activeUrlRef = useRef(null);
 
   useEffect(() => {
     const target = selectedDoc || recentDocuments[0] || null;
     setLiveDoc(target);
+    setCurrentPage(1);
+    setZoomLevel(100);
     if (target?.id) {
       api.documents
         .getById(target.id)
         .then((res) => {
-          if (res?.document) setLiveDoc(normalizeDocument(res.document));
+          if (res?.document) {
+            const norm = normalizeDocument(res.document);
+            setLiveDoc(norm);
+            if (norm.pageCount) setTotalPages(norm.pageCount);
+          }
         })
         .catch(() => {});
     }
   }, [selectedDoc, recentDocuments]);
 
   const doc = liveDoc;
+  const docId = doc?.id;
   const isReviewer = currentUser?.role === 'admin' || currentUser?.role === 'reviewer';
+
+  useEffect(() => {
+    if (!docId) {
+      setPreviewUrl(null);
+      return;
+    }
+
+    let cancelled = false;
+    setPreviewLoading(true);
+    setPreviewError('');
+
+    api.documents
+      .fetchPreviewPage(docId, currentPage)
+      .then((res) => {
+        if (cancelled) {
+          URL.revokeObjectURL(res.url);
+          return;
+        }
+        if (activeUrlRef.current) {
+          URL.revokeObjectURL(activeUrlRef.current);
+        }
+        activeUrlRef.current = res.url;
+        setPreviewUrl(res.url);
+        setTotalPages(Math.max(1, res.totalPages || 1));
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setPreviewError(err.message || 'Unable to load uploaded document');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPreviewLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [docId, currentPage]);
+
+  useEffect(() => {
+    return () => {
+      if (activeUrlRef.current) {
+        URL.revokeObjectURL(activeUrlRef.current);
+        activeUrlRef.current = null;
+      }
+    };
+  }, []);
 
   if (!doc) {
     return (
@@ -63,14 +167,6 @@ export default function ResultsView({
       </div>
     );
   }
-
-  const handleCopyText = () => {
-    const payload = doc.rawText || JSON.stringify(doc.extractedInfo, null, 2);
-    navigator.clipboard?.writeText(payload);
-    setCopied(true);
-    showToast('Extracted text copied to clipboard', 'success');
-    setTimeout(() => setCopied(false), 2000);
-  };
 
   const handleDownloadOriginal = async () => {
     try {
@@ -100,6 +196,8 @@ export default function ResultsView({
   };
 
   const findings = doc.findings || [];
+  const formatVal = doc.formatValidation || null;
+  const mockMatch = doc.mockDatabaseMatch || null;
 
   const getSeverityBadge = (severity) => {
     const s = String(severity || 'medium').toLowerCase();
@@ -144,185 +242,568 @@ export default function ResultsView({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left Column: Document Preview / Extracted Text */}
+        {/* Left Column: Original Uploaded Document Viewer */}
         <div className="lg:col-span-6 bg-white rounded-2xl border border-slate-200/80 shadow-xs flex flex-col overflow-hidden">
-          <div className="px-4 py-2.5 border-b border-slate-100 bg-slate-50/70 flex items-center justify-between text-xs text-slate-600">
-            <span className="font-semibold text-slate-800 truncate max-w-[200px]">
-              {doc.name}
-            </span>
+          <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="font-bold text-slate-900">Uploaded Document</span>
+              <span className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 shrink-0">
+                {doc.type}
+              </span>
+            </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
               <button
-                onClick={() => setZoomLevel((z) => Math.max(z - 15, 60))}
-                className="p-1 text-slate-500 hover:text-slate-800 rounded hover:bg-white transition-colors"
+                type="button"
+                onClick={() => setZoomLevel((z) => Math.max(z - 25, 50))}
+                className="p-1.5 text-slate-500 hover:text-slate-800 rounded hover:bg-white transition-colors"
                 title="Zoom Out"
+                aria-label="Zoom Out"
               >
                 <ZoomOut className="w-3.5 h-3.5" />
               </button>
-              <span className="text-[11px] font-mono text-slate-500 w-10 text-center">
+              <span className="text-[11px] font-mono text-slate-600 w-11 text-center">
                 {zoomLevel}%
               </span>
               <button
-                onClick={() => setZoomLevel((z) => Math.min(z + 15, 140))}
-                className="p-1 text-slate-500 hover:text-slate-800 rounded hover:bg-white transition-colors"
+                type="button"
+                onClick={() => setZoomLevel((z) => Math.min(z + 25, 250))}
+                className="p-1.5 text-slate-500 hover:text-slate-800 rounded hover:bg-white transition-colors"
                 title="Zoom In"
+                aria-label="Zoom In"
               >
                 <ZoomIn className="w-3.5 h-3.5" />
               </button>
               <button
+                type="button"
                 onClick={() => setZoomLevel(100)}
-                className="p-1 text-slate-500 hover:text-slate-800 rounded hover:bg-white transition-colors ml-1"
+                className="p-1.5 text-slate-500 hover:text-slate-800 rounded hover:bg-white transition-colors"
                 title="Reset Zoom"
+                aria-label="Reset Zoom"
               >
                 <RotateCw className="w-3.5 h-3.5" />
               </button>
             </div>
           </div>
 
-          <div className="p-6 bg-[#f1f5f9] min-h-[460px] flex items-center justify-center overflow-auto">
-            {viewMode === 'preview' ? (
-              <div
-                style={{ transform: `scale(${zoomLevel / 100})`, transformOrigin: 'top center' }}
-                className="transition-transform duration-200 w-full max-w-md bg-white rounded-lg shadow-lg border border-slate-200/90 p-7 text-slate-800 text-xs font-sans leading-relaxed space-y-4"
-              >
-                <div className="border-b border-slate-200 pb-3 text-center">
-                  <div className="inline-block px-2 py-0.5 rounded bg-indigo-50 text-indigo-600 font-bold text-[9px] mb-1">
-                    PRAMAAN DOCUMENT RECORD
-                  </div>
-                  <h2 className="text-base font-bold text-slate-900 tracking-tight break-all">
-                    {doc.name}
-                  </h2>
-                  <p className="text-[11px] text-slate-500 mt-1">
-                    {doc.docType} • {doc.size} • Uploaded {doc.uploadDate}
-                  </p>
-                </div>
-
-                <div>
-                  <h4 className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                    Summary
-                  </h4>
-                  <p className="text-xs text-slate-700 leading-relaxed">
-                    {doc.summary || 'Screening in progress or awaiting analysis.'}
-                  </p>
-                </div>
-
-                <div>
-                  <h4 className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                    Extracted Content Preview
-                  </h4>
-                  <pre className="whitespace-pre-wrap font-sans text-[11px] text-slate-600 bg-slate-50 p-3 rounded-lg border border-slate-200 max-h-56 overflow-y-auto">
-                    {doc.rawText || 'No text extracted yet.'}
-                  </pre>
-                </div>
+          <div className="p-4 sm:p-6 bg-[#f1f5f9] min-h-[460px] max-h-[680px] overflow-auto flex items-center justify-center">
+            {previewLoading ? (
+              <div className="flex flex-col items-center gap-2 text-slate-500 text-xs py-16">
+                <Loader2 className="w-6 h-6 animate-spin text-indigo-600" />
+                <span>Loading original uploaded document...</span>
               </div>
-            ) : (
-              <div className="w-full max-w-lg bg-slate-900 rounded-xl p-5 text-emerald-400 font-mono text-xs leading-relaxed shadow-lg overflow-x-auto relative space-y-4">
+            ) : previewError ? (
+              <div className="text-center space-y-3 p-6 bg-white rounded-xl border border-slate-200 max-w-sm">
+                <FileText className="w-8 h-8 text-slate-400 mx-auto" />
+                <p className="text-xs text-slate-600">{previewError}</p>
                 <button
-                  onClick={handleCopyText}
-                  className="absolute top-3 right-3 px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[10px] flex items-center gap-1 border border-slate-700"
+                  type="button"
+                  onClick={handleDownloadOriginal}
+                  className="px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold inline-flex items-center gap-1.5"
                 >
-                  {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                  <span>{copied ? 'Copied' : 'Copy Text'}</span>
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download Original</span>
                 </button>
-                <div className="text-[10px] uppercase tracking-wider text-slate-400">
-                  Raw Extracted Document Text
-                </div>
-                <pre className="whitespace-pre-wrap text-slate-200 text-[11px] max-h-80 overflow-y-auto">
-                  {doc.rawText || 'No extracted text available.'}
-                </pre>
               </div>
-            )}
+            ) : previewUrl ? (
+              <div className="flex justify-center items-start w-full">
+                <img
+                  src={previewUrl}
+                  alt={doc.name}
+                  style={
+                    zoomLevel === 100
+                      ? undefined
+                      : { width: `${zoomLevel}%`, maxWidth: 'none' }
+                  }
+                  className={`rounded-lg shadow-md border border-slate-200/90 bg-white object-contain transition-all duration-150 ${
+                    zoomLevel === 100 ? 'max-h-[580px] w-auto max-w-full' : 'h-auto'
+                  }`}
+                />
+              </div>
+            ) : null}
           </div>
 
-          <div className="p-4 border-t border-slate-100 flex items-center justify-center gap-3 bg-white">
-            <button
-              onClick={() => setViewMode('preview')}
-              className={`px-4 py-2 rounded-xl text-xs font-semibold transition-all ${
-                viewMode === 'preview'
-                  ? 'bg-indigo-600 text-white shadow-md shadow-indigo-500/20'
-                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-              }`}
-            >
-              Document Preview
-            </button>
+          <div className="px-4 py-3 border-t border-slate-100 bg-white flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-slate-500 truncate max-w-[220px]" title={doc.name}>
+              {doc.name}
+            </span>
 
-            <button
-              onClick={() => setViewMode('extracted')}
-              className={`px-4 py-2 rounded-xl text-xs font-semibold transition-all ${
-                viewMode === 'extracted'
-                  ? 'bg-indigo-600 text-white shadow-md shadow-indigo-500/20'
-                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-              }`}
-            >
-              Extracted Text
-            </button>
+            <div className="flex items-center gap-2">
+              {totalPages > 1 && (
+                <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-lg px-2 py-1">
+                  <button
+                    type="button"
+                    disabled={currentPage <= 1 || previewLoading}
+                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                    className="p-0.5 text-slate-600 hover:text-indigo-600 disabled:opacity-40"
+                    title="Previous Page"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <span className="text-[11px] font-semibold text-slate-700 px-1">
+                    Page {currentPage} of {totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={currentPage >= totalPages || previewLoading}
+                    onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                    className="p-0.5 text-slate-600 hover:text-indigo-600 disabled:opacity-40"
+                    title="Next Page"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={handleDownloadOriginal}
+                className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-[11px] inline-flex items-center gap-1.5 transition-colors"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download</span>
+              </button>
+            </div>
           </div>
         </div>
 
-        {/* Right Column: Screening Details, Findings, Reviews */}
+        {/* Right Column: Dual Verification (Section A: Official Format Validation, Section B: Mock DB Matching), Findings, Reviews */}
         <div className="lg:col-span-6 space-y-5">
-          <div className={`p-4 rounded-2xl border flex items-start justify-between gap-4 ${
+          {/* Overall Status Summary Banner (strictly separates Format Check and Mock DB Check) */}
+          <div className={`p-4 rounded-2xl border space-y-3 ${
             doc.status === 'Passed'
               ? 'bg-emerald-50/70 border-emerald-200/80'
               : doc.status === 'Rejected'
               ? 'bg-rose-50/70 border-rose-200/80'
               : 'bg-amber-50/70 border-amber-200/80'
           }`}>
-            <div className="flex items-start gap-3">
-              <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                doc.status === 'Passed'
-                  ? 'bg-emerald-100 text-emerald-600'
-                  : doc.status === 'Rejected'
-                  ? 'bg-rose-100 text-rose-600'
-                  : 'bg-amber-100 text-amber-600'
-              }`}>
-                {doc.status === 'Passed' ? (
-                  <CheckCircle2 className="w-5 h-5 stroke-[2.2]" />
-                ) : (
-                  <AlertTriangle className="w-5 h-5 stroke-[2.2]" />
-                )}
-              </div>
-              <div>
-                <h3 className="font-bold text-sm text-slate-900">{doc.status}</h3>
-                <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
-                  {doc.summary || 'Awaiting screening completion.'}
-                </p>
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                  doc.status === 'Passed'
+                    ? 'bg-emerald-100 text-emerald-600'
+                    : doc.status === 'Rejected'
+                    ? 'bg-rose-100 text-rose-600'
+                    : 'bg-amber-100 text-amber-600'
+                }`}>
+                  {doc.status === 'Passed' ? (
+                    <CheckCircle2 className="w-5 h-5 stroke-[2.2]" />
+                  ) : (
+                    <AlertTriangle className="w-5 h-5 stroke-[2.2]" />
+                  )}
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm text-slate-900">
+                    Screening Status: {doc.status}
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                    {doc.summary || 'Awaiting dual verification completion.'}
+                  </p>
+                </div>
               </div>
             </div>
 
-            <div className="flex flex-col items-center shrink-0 bg-white/80 backdrop-blur-xs px-3 py-1.5 rounded-xl border border-slate-200 shadow-xs">
-              <span className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider">
-                Confidence
-              </span>
-              <span className="text-base font-extrabold text-slate-900">
-                {doc.confidenceScore !== null ? `${doc.confidenceScore}%` : '--'}
-              </span>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+              <div className="bg-white/90 rounded-xl border border-slate-200/80 px-3 py-2 flex flex-col gap-1">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Check 1: Format Validation
+                </span>
+                <span className={`text-[11px] font-bold px-2 py-0.5 rounded-md border w-fit ${getFormatBadgeClass(formatVal?.status)}`}>
+                  {formatVal?.status || (doc.rawStatus === 'processing' ? 'PROCESSING' : 'UNAVAILABLE')}
+                </span>
+              </div>
+
+              <div className="bg-white/90 rounded-xl border border-slate-200/80 px-3 py-2 flex flex-col gap-1">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Check 2: Mock DB Matching
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className={`text-[11px] font-bold px-2 py-0.5 rounded-md border w-fit ${getMockBadgeClass(mockMatch?.existenceStatus)}`}>
+                    {mockMatch?.existenceStatus || (doc.rawStatus === 'processing' ? 'PROCESSING' : 'UNAVAILABLE')}
+                  </span>
+                  {mockMatch?.existenceStatus === 'RECORD FOUND' && mockMatch?.detailStatus && (
+                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${getMockBadgeClass(mockMatch.detailStatus)}`}>
+                      {mockMatch.detailStatus}
+                    </span>
+                  )}
+                </div>
+              </div>
             </div>
           </div>
 
-          {/* Document Metadata */}
-          <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-5">
-            <h3 className="font-bold text-sm text-slate-900 mb-3 pb-2 border-b border-slate-100">
-              Document Metadata
-            </h3>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <div className="flex justify-between py-1.5 border-b border-slate-50">
-                <span className="text-slate-400 font-medium">Owner</span>
-                <span className="font-semibold text-slate-800">{doc.ownerName}</span>
+          {/* SECTION A: Official Format Validation */}
+          <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-indigo-600" />
+                <h3 className="font-bold text-sm text-slate-900">
+                  Section A: Official Format Validation
+                </h3>
               </div>
-              <div className="flex justify-between py-1.5 border-b border-slate-50">
-                <span className="text-slate-400 font-medium">Document Type</span>
-                <span className="font-semibold text-slate-800">{doc.docType}</span>
-              </div>
-              <div className="flex justify-between py-1.5 border-b border-slate-50">
-                <span className="text-slate-400 font-medium">Format</span>
-                <span className="font-semibold text-slate-800">{doc.mimeType}</span>
-              </div>
-              <div className="flex justify-between py-1.5 border-b border-slate-50">
-                <span className="text-slate-400 font-medium">Size</span>
-                <span className="font-semibold text-slate-800">{doc.size}</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${getFormatBadgeClass(formatVal?.status)}`}>
+                  {formatVal?.status || 'PENDING'}
+                </span>
+                {formatVal?.confidenceScore !== undefined && formatVal?.confidenceScore !== null && (
+                  <span className="text-[11px] font-semibold text-indigo-700 bg-indigo-50 px-2.5 py-0.5 rounded-full border border-indigo-200">
+                    Format Consistency: {formatVal.confidenceScore}%
+                  </span>
+                )}
               </div>
             </div>
+
+            <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/70 text-[11px] text-slate-600 flex items-start gap-2">
+              <Info className="w-3.5 h-3.5 text-indigo-500 shrink-0 mt-0.5" />
+              <span>
+                {formatVal?.disclaimer ||
+                  'Official format validation checks structure, field placement, and formatting. Format consistency does NOT prove government authenticity.'}
+              </span>
+            </div>
+
+            {/* Technical & Classification Metadata */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 text-xs">
+              <div className="flex justify-between gap-2 py-1.5 border-b border-slate-50">
+                <span className="text-slate-400 font-medium shrink-0">Document Category</span>
+                <span className="font-semibold text-slate-800 text-right">
+                  {doc.detectedCategory || 'General'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2 py-1.5 border-b border-slate-50">
+                <span className="text-slate-400 font-medium shrink-0">Document Type</span>
+                <span className="font-semibold text-slate-800 text-right">
+                  {doc.detectedDocType || doc.docType}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2 py-1.5 border-b border-slate-50">
+                <span className="text-slate-400 font-medium shrink-0">File Format / Size</span>
+                <span className="font-semibold text-slate-800 text-right">
+                  {doc.fileKind || doc.mimeType} · {doc.size}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2 py-1.5 border-b border-slate-50">
+                <span className="text-slate-400 font-medium shrink-0">Upload Date / OCR</span>
+                <span className="font-semibold text-slate-800 text-right">
+                  {doc.uploadDate}
+                  {doc.extractionConfidence !== null && doc.extractionConfidence !== undefined
+                    ? ` · OCR ${doc.extractionConfidence}%`
+                    : ''}
+                </span>
+              </div>
+            </div>
+
+            {/* Read-Only Extracted Fields */}
+            <div className="pt-1">
+              <div className="flex items-center justify-between mb-2.5">
+                <h4 className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                  Detected Document Fields (Read-Only)
+                </h4>
+                {Array.isArray(doc.extractedMetadata?.fields) && doc.extractedMetadata.fields.length > 0 && (
+                  <span className="text-[11px] text-slate-500 font-medium">
+                    {doc.extractedMetadata.fields.filter((f) => f.value).length} of {doc.extractedMetadata.fields.length} detected
+                  </span>
+                )}
+              </div>
+
+              {doc.rawStatus === 'processing' ? (
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/70 text-xs text-slate-500">
+                  Running OpenCV preprocessing, OCR recognition, and format validation...
+                </div>
+              ) : Array.isArray(doc.extractedMetadata?.fields) && doc.extractedMetadata.fields.length > 0 ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                  {doc.extractedMetadata.fields.map((field) => {
+                    const confPct = formatFieldConfidence(field.confidence);
+                    const isLowConf =
+                      Boolean(field.value) &&
+                      (field.status === 'low_confidence' || (confPct !== null && confPct < 70));
+                    const isWide =
+                      ['address', 'registeredAddress', 'partiesInvolved', 'subjects', 'documentTitle'].includes(field.key) ||
+                      (field.value && String(field.value).length > 36);
+
+                    return (
+                      <div
+                        key={field.key || field.label}
+                        className={`p-2.5 rounded-xl border flex flex-col gap-1 ${
+                          isWide ? 'sm:col-span-2' : ''
+                        } ${
+                          isLowConf
+                            ? 'bg-amber-50/70 border-amber-300/80'
+                            : 'bg-slate-50/80 border-slate-200/70'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] text-slate-500 font-medium">
+                            {field.label}
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            {isLowConf ? (
+                              <span className="text-[10px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded border border-amber-200 inline-flex items-center gap-1">
+                                <AlertTriangle className="w-2.5 h-2.5" />
+                                Needs Review{confPct !== null ? ` (${confPct}%)` : ''}
+                              </span>
+                            ) : confPct !== null && field.value ? (
+                              <span className="text-[10px] font-semibold text-indigo-600 bg-indigo-50 px-1.5 py-0.5 rounded border border-indigo-100">
+                                {confPct}%
+                              </span>
+                            ) : (
+                              <span className="text-[10px] font-medium text-slate-400">
+                                Missing
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <span
+                          className={`font-semibold break-words select-text ${
+                            field.value ? 'text-slate-800' : 'text-slate-400 italic font-normal'
+                          }`}
+                        >
+                          {field.value || 'Not Detected'}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/70 text-xs text-slate-500">
+                  {doc.detectedCategory === 'Unknown'
+                    ? 'Document content was unreadable or minimal — no reliable fields detected.'
+                    : 'No structured metadata fields detected yet. Use Re-screen below to refresh validation.'}
+                </div>
+              )}
+            </div>
+
+            {/* Read-Only Line-by-Line Extracted Text (captures every readable item on any public document) */}
+            {(() => {
+              const ocrLineItems =
+                Array.isArray(doc.extractedMetadata?.extractedLines) && doc.extractedMetadata.extractedLines.length > 0
+                  ? doc.extractedMetadata.extractedLines
+                  : (doc.rawText || '')
+                      .split(/\r?\n/)
+                      .map((t) => t.trim())
+                      .filter(Boolean)
+                      .map((t) => ({ text: t, confidence: null, page: 1 }));
+
+              if (ocrLineItems.length === 0) return null;
+
+              return (
+                <details open className="pt-2 border-t border-slate-100">
+                  <summary className="cursor-pointer select-none flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-slate-500 hover:text-indigo-600">
+                    <span>All Extracted Text Lines (Read-Only)</span>
+                    <span className="text-[11px] font-semibold text-indigo-600 normal-case">
+                      {ocrLineItems.length} line(s) extracted
+                    </span>
+                  </summary>
+                  <div className="mt-2.5 max-h-56 overflow-y-auto rounded-xl border border-slate-200/80 divide-y divide-slate-100 bg-slate-50/50 text-xs">
+                    {ocrLineItems.map((ln, idx) => {
+                      const pct = formatFieldConfidence(ln.confidence);
+                      const isLow = pct !== null && pct < 70;
+                      return (
+                        <div key={idx} className="px-3 py-1.5 flex items-start justify-between gap-3">
+                          <div className="flex items-start gap-2 min-w-0">
+                            <span className="text-[10px] font-mono text-slate-400 shrink-0 mt-0.5">
+                              {String(idx + 1).padStart(2, '0')}
+                            </span>
+                            <span className="text-slate-800 break-words select-text leading-snug">
+                              {ln.text}
+                            </span>
+                          </div>
+                          {pct !== null && (
+                            <span
+                              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded shrink-0 ${
+                                isLow
+                                  ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                  : 'bg-white text-slate-500 border border-slate-200'
+                              }`}
+                            >
+                              {pct}%
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </details>
+              );
+            })()}
+
+            {/* Format Checks: Missing / Invalid Fields, Layout, QR/MRZ & Tampering */}
+            {formatVal && (
+              <div className="space-y-3 pt-2 border-t border-slate-100 text-xs">
+                {formatVal.specificationReference && (
+                  <div className="text-[11px] text-slate-500">
+                    Reference Spec: <span className="font-semibold text-slate-700">{formatVal.specificationReference}</span>
+                  </div>
+                )}
+
+                {Array.isArray(formatVal.missingFields) && formatVal.missingFields.length > 0 && (
+                  <div className="p-2.5 rounded-xl bg-amber-50/70 border border-amber-200/80 space-y-1">
+                    <span className="text-[11px] font-bold text-amber-900 block">Missing Required Fields</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {formatVal.missingFields.map((mf) => (
+                        <span key={mf.key} className="px-2 py-0.5 rounded bg-white border border-amber-200 text-amber-800 text-[11px] font-medium">
+                          {mf.label}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {Array.isArray(formatVal.invalidFormatFields) && formatVal.invalidFormatFields.length > 0 && (
+                  <div className="p-2.5 rounded-xl bg-rose-50/70 border border-rose-200/80 space-y-1">
+                    <span className="text-[11px] font-bold text-rose-900 block">Incorrectly Formatted Fields</span>
+                    {formatVal.invalidFormatFields.map((inv, idx) => (
+                      <div key={idx} className="text-[11px] text-rose-800">
+                        <strong>{inv.field}:</strong> {inv.reason}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {Array.isArray(formatVal.layoutIssues) && formatVal.layoutIssues.length > 0 && (
+                  <div className="p-2.5 rounded-xl bg-amber-50/70 border border-amber-200/80 space-y-1">
+                    <span className="text-[11px] font-bold text-amber-900 block">Layout & Positioning Checks</span>
+                    {formatVal.layoutIssues.map((li, idx) => (
+                      <div key={idx} className="text-[11px] text-amber-900">• {li}</div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/70 space-y-1">
+                    <div className="flex items-center gap-1.5 font-semibold text-slate-700 text-[11px]">
+                      <QrCode className="w-3.5 h-3.5 text-indigo-600" />
+                      <span>QR / MRZ Inspection</span>
+                    </div>
+                    <p className="text-[11px] text-slate-600 leading-snug">
+                      {formatVal.qrMrzValidation?.mrz?.present
+                        ? formatVal.qrMrzValidation.mrz.summary
+                        : formatVal.qrMrzValidation?.qr?.decoded
+                        ? `QR decoded (${formatVal.qrMrzValidation.qr.format})`
+                        : formatVal.qrMrzValidation?.qr?.detected
+                        ? 'QR pattern detected (compressed/unreadable payload)'
+                        : 'No embedded QR/MRZ code decoded'}
+                    </p>
+                  </div>
+
+                  <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/70 space-y-1">
+                    {(() => {
+                      const overallRisk =
+                        formatVal.formatRiskLevel ||
+                        (formatVal.status === 'INCOMPLETE' && (formatVal.missingFields?.length || 0) >= 2
+                          ? 'high'
+                          : formatVal.tamperingIndicators?.riskLevel || 'low');
+                      const badgeCls =
+                        overallRisk === 'high'
+                          ? 'bg-rose-100 text-rose-700'
+                          : overallRisk === 'medium'
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-emerald-100 text-emerald-700';
+                      return (
+                        <>
+                          <div className="flex items-center justify-between font-semibold text-slate-700 text-[11px]">
+                            <span>Format &amp; Forensics Risk</span>
+                            <span className={`uppercase px-1.5 py-0.5 rounded text-[10px] font-bold ${badgeCls}`}>
+                              {overallRisk} risk
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-600 leading-snug">
+                            {formatVal.tamperingIndicators?.signals?.length > 0
+                              ? formatVal.tamperingIndicators.signals[0]
+                              : overallRisk === 'high'
+                              ? `High format risk due to ${formatVal.missingFields?.length || 0} missing required field(s) or validation errors.`
+                              : `Visual forensics: ${formatVal.tamperingIndicators?.riskLevel || 'low'} (score ${formatVal.tamperingIndicators?.score ?? 0}/100).`}
+                          </p>
+                        </>
+                      );
+                    })()}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* SECTION B: Mock Database Matching */}
+          <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+              <div className="flex items-center gap-2">
+                <Database className="w-4 h-4 text-blue-600" />
+                <h3 className="font-bold text-sm text-slate-900">
+                  Section B: Mock Database Matching
+                </h3>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${getMockBadgeClass(mockMatch?.existenceStatus)}`}>
+                  {mockMatch?.existenceStatus || 'PENDING'}
+                </span>
+                {mockMatch?.existenceStatus === 'RECORD FOUND' && mockMatch?.detailStatus && (
+                  <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${getMockBadgeClass(mockMatch.detailStatus)}`}>
+                    {mockMatch.detailStatus}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="p-2.5 rounded-xl bg-blue-50/60 border border-blue-200/70 text-[11px] text-blue-900 flex items-start gap-2">
+              <Info className="w-3.5 h-3.5 text-blue-600 shrink-0 mt-0.5" />
+              <span>
+                {mockMatch?.disclaimer ||
+                  'This check compares extracted fields strictly against PRAMAAN internal mock/test records — NOT a government database. RECORD NOT FOUND does not imply a document is fake.'}
+              </span>
+            </div>
+
+            {doc.rawStatus === 'processing' ? (
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/70 text-xs text-slate-500">
+                Querying internal mock reference records...
+              </div>
+            ) : mockMatch ? (
+              <div className="space-y-3">
+                <p className="text-xs text-slate-700 leading-relaxed">
+                  {mockMatch.explanation}
+                </p>
+
+                {Array.isArray(mockMatch.matchedFields) && mockMatch.matchedFields.length > 0 && (
+                  <div className="overflow-hidden rounded-xl border border-slate-200/80">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead className="bg-slate-50 text-slate-500 text-[11px] border-b border-slate-200">
+                        <tr>
+                          <th className="py-2 px-3 font-semibold">Field</th>
+                          <th className="py-2 px-3 font-semibold">Extracted (OCR)</th>
+                          <th className="py-2 px-3 font-semibold">Mock Record</th>
+                          <th className="py-2 px-3 font-semibold text-right">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {mockMatch.matchedFields.map((mf, i) => (
+                          <tr key={mf.field || i} className="bg-white">
+                            <td className="py-2 px-3 font-medium text-slate-700">{mf.label}</td>
+                            <td className="py-2 px-3 text-slate-800 font-mono text-[11px]">{mf.extractedMasked}</td>
+                            <td className="py-2 px-3 text-slate-600 font-mono text-[11px]">{mf.recordMasked}</td>
+                            <td className="py-2 px-3 text-right">
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase border ${
+                                  mf.matchStatus === 'MATCH'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : mf.matchStatus === 'MISMATCH'
+                                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                    : mf.matchStatus === 'NOT_FOUND'
+                                    ? 'bg-blue-50 text-blue-700 border-blue-200'
+                                    : 'bg-amber-50 text-amber-800 border-amber-200'
+                                }`}
+                              >
+                                {mf.matchStatus.replace(/_/g, ' ')}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/70 text-xs text-slate-500">
+                Mock database comparison has not been executed for this document yet. Click Re-screen below to run Dual Verification.
+              </div>
+            )}
           </div>
 
           {/* Findings Card */}

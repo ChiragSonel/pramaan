@@ -5,6 +5,8 @@ import {
   listDocuments,
   getDocument,
   downloadDocument,
+  viewDocumentFile,
+  previewDocumentPage,
   deleteDocument,
   reviewDocument
 } from '../controllers/documentController.js';
@@ -50,6 +52,8 @@ router.post(
 router.get('/', validate({ query: listQuerySchema }), listDocuments);
 router.get('/:id', validate({ params: idParamSchema }), getDocument);
 router.get('/:id/download', validate({ params: idParamSchema }), downloadDocument);
+router.get('/:id/file', validate({ params: idParamSchema }), viewDocumentFile);
+router.get('/:id/preview', validate({ params: idParamSchema }), previewDocumentPage);
 router.delete('/:id', validate({ params: idParamSchema }), deleteDocument);
 router.post(
   '/:id/review',

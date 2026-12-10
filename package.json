@@ -10,6 +10,7 @@
     "build": "vite build --config frontend/vite.config.js",
     "start": "node backend/server.js",
     "seed": "node database/seed.js",
+    "seed:mock": "node database/seedMockRecords.js",
     "preview": "vite preview --config frontend/vite.config.js"
   },
   "dependencies": {

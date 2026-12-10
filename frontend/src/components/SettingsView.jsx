@@ -8,7 +8,10 @@ import {
   Sun,
   Moon,
   Monitor,
-  History
+  History,
+  Database,
+  Plus,
+  Trash2
 } from 'lucide-react';
 import { api } from '../api/client';
 
@@ -38,6 +41,61 @@ export default function SettingsView({
   const [showPasswordModal, setShowPasswordModal] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
+
+  // Admin-only Mock Database Management State
+  const isAdmin = currentUser?.role === 'admin';
+  const [mockRecords, setMockRecords] = useState([]);
+  const [mockLoading, setMockLoading] = useState(false);
+  const [newMock, setNewMock] = useState({
+    documentCategory: 'Identity',
+    documentType: 'PAN Card',
+    documentNumber: '',
+    holderName: '',
+    dateOfBirth: '',
+    issueDate: '',
+    memberGroup: 'Team Member'
+  });
+
+  const loadMockRecords = async () => {
+    if (!isAdmin) return;
+    setMockLoading(true);
+    try {
+      const res = await api.mockRecords.list();
+      setMockRecords(res?.records || []);
+    } catch {
+      // ignore silently if role changes
+    } finally {
+      setMockLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isAdmin) {
+      loadMockRecords();
+    }
+  }, [isAdmin]);
+
+  const handleAddMockRecord = async (e) => {
+    e.preventDefault();
+    try {
+      await api.mockRecords.create(newMock);
+      showToast('Mock team record saved securely (hash stored, masked display).', 'success');
+      setNewMock((prev) => ({ ...prev, documentNumber: '', holderName: '', dateOfBirth: '', issueDate: '' }));
+      await loadMockRecords();
+    } catch (err) {
+      showToast(err.message || 'Failed to add mock record', 'error');
+    }
+  };
+
+  const handleDeleteMockRecord = async (id) => {
+    try {
+      await api.mockRecords.delete(id);
+      showToast('Mock record removed.', 'info');
+      await loadMockRecords();
+    } catch (err) {
+      showToast(err.message || 'Failed to delete mock record', 'error');
+    }
+  };
 
   const isDark = themeMode === 'dark';
 
@@ -449,6 +507,133 @@ export default function SettingsView({
           </div>
         </div>
       </div>
+
+      {/* Admin-Only Mock Database Records Manager */}
+      {isAdmin && (
+        <div className={`rounded-2xl border shadow-xs p-6 space-y-4 ${
+          isDark ? 'bg-[#111A2E] border-slate-800' : 'bg-white border-slate-200/80'
+        }`}>
+          <div className={`flex flex-wrap items-center justify-between gap-2 pb-3 border-b ${
+            isDark ? 'border-slate-800' : 'border-slate-100'
+          }`}>
+            <div className="flex items-center gap-2">
+              <Database className="w-4 h-4 text-blue-500" />
+              <h3 className={`font-bold text-sm ${isDark ? 'text-white' : 'text-slate-900'}`}>
+                Internal Mock Team Database Records (Admin Only)
+              </h3>
+            </div>
+            <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
+              MOCK_TEAM_DB · {mockRecords.length} record(s)
+            </span>
+          </div>
+
+          <p className={`text-xs ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+            Add fictional team member records here for Check Two (Mock Database Matching). Document numbers are SHA-256 hashed for comparison and displayed masked only.
+          </p>
+
+          <form onSubmit={handleAddMockRecord} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 text-xs">
+            <select
+              value={newMock.documentCategory}
+              onChange={(e) => setNewMock((p) => ({ ...p, documentCategory: e.target.value }))}
+              className="px-3 py-2 rounded-xl border border-slate-200 text-slate-800 bg-white"
+            >
+              <option value="Identity">Identity</option>
+              <option value="Educational">Educational</option>
+              <option value="Financial">Financial</option>
+              <option value="Business">Business</option>
+              <option value="Legal">Legal</option>
+              <option value="Government Certificate">Gov Certificate</option>
+              <option value="Transport">Transport</option>
+            </select>
+            <input
+              type="text"
+              placeholder="Document Type (e.g. PAN Card)"
+              value={newMock.documentType}
+              onChange={(e) => setNewMock((p) => ({ ...p, documentType: e.target.value }))}
+              className="px-3 py-2 rounded-xl border border-slate-200 text-slate-800 bg-white"
+              required
+            />
+            <input
+              type="text"
+              placeholder="Document Number"
+              value={newMock.documentNumber}
+              onChange={(e) => setNewMock((p) => ({ ...p, documentNumber: e.target.value }))}
+              className="px-3 py-2 rounded-xl border border-slate-200 text-slate-800 bg-white"
+              required
+            />
+            <input
+              type="text"
+              placeholder="Holder Full Name"
+              value={newMock.holderName}
+              onChange={(e) => setNewMock((p) => ({ ...p, holderName: e.target.value }))}
+              className="px-3 py-2 rounded-xl border border-slate-200 text-slate-800 bg-white"
+              required
+            />
+            <input
+              type="text"
+              placeholder="DOB (DD/MM/YYYY)"
+              value={newMock.dateOfBirth}
+              onChange={(e) => setNewMock((p) => ({ ...p, dateOfBirth: e.target.value }))}
+              className="px-3 py-2 rounded-xl border border-slate-200 text-slate-800 bg-white"
+            />
+            <button
+              type="submit"
+              className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold inline-flex items-center justify-center gap-1.5"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Add Mock Record</span>
+            </button>
+          </form>
+
+          <div className="overflow-x-auto rounded-xl border border-slate-200/80">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead className="bg-slate-50 text-slate-500 text-[11px] border-b border-slate-200">
+                <tr>
+                  <th className="py-2 px-3 font-semibold">Category / Type</th>
+                  <th className="py-2 px-3 font-semibold">Holder Name</th>
+                  <th className="py-2 px-3 font-semibold">Masked Doc No</th>
+                  <th className="py-2 px-3 font-semibold">DOB</th>
+                  <th className="py-2 px-3 font-semibold">Group</th>
+                  <th className="py-2 px-3 font-semibold text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 bg-white text-slate-800">
+                {mockLoading ? (
+                  <tr>
+                    <td colSpan={6} className="py-4 text-center text-slate-400">Loading mock records...</td>
+                  </tr>
+                ) : mockRecords.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-4 text-center text-slate-400">No mock team records added yet.</td>
+                  </tr>
+                ) : (
+                  mockRecords.map((rec) => (
+                    <tr key={rec.id}>
+                      <td className="py-2 px-3 font-medium">
+                        {rec.documentType} <span className="text-[10px] text-slate-400">({rec.documentCategory})</span>
+                      </td>
+                      <td className="py-2 px-3">{rec.holderName}</td>
+                      <td className="py-2 px-3 font-mono text-[11px]">{rec.documentNumberMasked}</td>
+                      <td className="py-2 px-3">{rec.dateOfBirth || '—'}</td>
+                      <td className="py-2 px-3">{rec.memberGroup}</td>
+                      <td className="py-2 px-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteMockRecord(rec.id)}
+                          className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg"
+                          title="Delete Mock Record"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* Edit Profile Modal */}
       {isEditingProfile && (
