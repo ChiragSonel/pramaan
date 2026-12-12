@@ -51,6 +51,20 @@ export function serializeDocument(docRow, screeningRow = null, reviewRows = [], 
       ? 'PNG'
       : 'JPG';
 
+  const metadata = screeningRow ? safeJsonParse(screeningRow.extracted_metadata, null) : null;
+  const formatValidation = screeningRow
+    ? (() => {
+        const parsed = safeJsonParse(screeningRow.format_validation_json, null);
+        return parsed && parsed.status ? parsed : null;
+      })()
+    : null;
+  const mockDatabaseMatch = screeningRow
+    ? (() => {
+        const parsed = safeJsonParse(screeningRow.mock_match_json, null);
+        return parsed && parsed.existenceStatus ? parsed : null;
+      })()
+    : null;
+
   return {
     id: docRow.id,
     ownerId: docRow.owner_id,
@@ -62,6 +76,11 @@ export function serializeDocument(docRow, screeningRow = null, reviewRows = [], 
     sizeFormatted: formatBytes(docRow.size),
     fileKind,
     docType: docRow.doc_type,
+    docTypeHint: docRow.doc_type_hint || null,
+    hasBackSide: Boolean(docRow.back_stored_name),
+    backOriginalName: docRow.back_original_name || null,
+    backMimeType: docRow.back_mime_type || null,
+    backSizeFormatted: docRow.back_size ? formatBytes(docRow.back_size) : null,
     status: docRow.status,
     uploadedAt: docRow.uploaded_at,
     screening: screeningRow
@@ -79,15 +98,14 @@ export function serializeDocument(docRow, screeningRow = null, reviewRows = [], 
             screeningRow.extraction_confidence !== null && screeningRow.extraction_confidence !== undefined
               ? screeningRow.extraction_confidence
               : null,
-          metadata: safeJsonParse(screeningRow.extracted_metadata, null),
-          formatValidation: (() => {
-            const parsed = safeJsonParse(screeningRow.format_validation_json, null);
-            return parsed && parsed.status ? parsed : null;
-          })(),
-          mockDatabaseMatch: (() => {
-            const parsed = safeJsonParse(screeningRow.mock_match_json, null);
-            return parsed && parsed.existenceStatus ? parsed : null;
-          })(),
+          classificationStatus: metadata?.classification_status || null,
+          frontOcrText: metadata?.front_ocr_text || null,
+          backOcrText: metadata?.back_ocr_text || null,
+          extractedFields: metadata?.extracted_fields || null,
+          missingFields: metadata?.missing_fields || formatValidation?.missingFields || [],
+          metadata,
+          formatValidation,
+          mockDatabaseMatch,
           screenedAt: screeningRow.screened_at
         }
       : null,

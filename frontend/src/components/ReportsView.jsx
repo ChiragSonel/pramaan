@@ -21,21 +21,23 @@ export default function ReportsView({
 }) {
   const [selectedFilter, setSelectedFilter] = useState('All');
   const [hoveredTrendPoint, setHoveredTrendPoint] = useState(null);
-  const [fromDate, setFromDate] = useState('');
-  const [toDate, setToDate] = useState('');
+  const [selectedDate, setSelectedDate] = useState('');
   const [filteredReport, setFilteredReport] = useState(reportsData);
+
+  const dateFrom = selectedDate ? new Date(`${selectedDate}T00:00:00`).toISOString() : '';
+  const dateTo = selectedDate ? new Date(`${selectedDate}T23:59:59.999`).toISOString() : '';
 
   useEffect(() => {
     setFilteredReport(reportsData);
   }, [reportsData]);
 
   useEffect(() => {
-    if (!fromDate && !toDate) {
+    if (!selectedDate) {
       setFilteredReport(reportsData);
       return;
     }
     api.reports
-      .getSummary({ from: fromDate, to: toDate })
+      .getSummary({ from: dateFrom, to: dateTo })
       .then((res) => {
         setFilteredReport({
           summary: res.summary,
@@ -43,7 +45,7 @@ export default function ReportsView({
         });
       })
       .catch(() => {});
-  }, [fromDate, toDate, reportsData]);
+  }, [selectedDate, dateFrom, dateTo, reportsData]);
 
   const summary = filteredReport?.summary || {
     total: 0,
@@ -64,7 +66,7 @@ export default function ReportsView({
   const handleExportCsv = async () => {
     try {
       showToast('Exporting CSV verification report...', 'info');
-      await api.reports.exportReport('csv', fromDate, toDate);
+      await api.reports.exportReport('csv', dateFrom, dateTo);
     } catch (err) {
       showToast(err.message || 'CSV export failed', 'error');
     }
@@ -73,7 +75,7 @@ export default function ReportsView({
   const handleExportPdf = async () => {
     try {
       showToast('Generating PDF Verification Report...', 'success');
-      await api.reports.exportReport('pdf', fromDate, toDate);
+      await api.reports.exportReport('pdf', dateFrom, dateTo);
     } catch (err) {
       showToast(err.message || 'PDF export failed', 'error');
     }
@@ -185,17 +187,10 @@ export default function ReportsView({
         <div className="flex flex-wrap items-center gap-2.5">
           <input
             type="date"
-            value={fromDate}
-            onChange={(e) => setFromDate(e.target.value)}
+            value={selectedDate}
+            onChange={(e) => setSelectedDate(e.target.value)}
             className="px-2.5 py-1.5 rounded-xl border border-slate-200 text-xs text-slate-700 bg-white"
-            title="From date"
-          />
-          <input
-            type="date"
-            value={toDate}
-            onChange={(e) => setToDate(e.target.value)}
-            className="px-2.5 py-1.5 rounded-xl border border-slate-200 text-xs text-slate-700 bg-white"
-            title="To date"
+            title="Filter by date"
           />
           <button
             onClick={handleExportCsv}

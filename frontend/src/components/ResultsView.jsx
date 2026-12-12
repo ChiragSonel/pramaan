@@ -20,6 +20,7 @@ import {
   Info
 } from 'lucide-react';
 import { api, normalizeDocument } from '../api/client';
+import { DOCUMENT_TYPE_GROUPS } from '../data/documentTypes';
 
 function formatFieldConfidence(conf) {
   if (conf === null || conf === undefined || Number.isNaN(Number(conf))) return null;
@@ -70,6 +71,7 @@ export default function ResultsView({
 }) {
   const [zoomLevel, setZoomLevel] = useState(100);
   const [reviewComment, setReviewComment] = useState('');
+  const [fallbackDocType, setFallbackDocType] = useState('');
   const [liveDoc, setLiveDoc] = useState(selectedDoc || recentDocuments[0] || null);
 
   // Original uploaded document / PDF page preview state
@@ -177,9 +179,9 @@ export default function ResultsView({
     }
   };
 
-  const handleRescreen = async () => {
+  const handleRescreen = async (hintOverride = '') => {
     try {
-      await api.screening.rescreen(doc.id);
+      await api.screening.rescreen(doc.id, { documentTypeHint: hintOverride });
       if (setDocumentBeingScreened) {
         setDocumentBeingScreened({
           documentId: doc.id,
@@ -188,7 +190,10 @@ export default function ResultsView({
           size: doc.size
         });
       }
-      showToast('Re-screening initiated...', 'info');
+      showToast(
+        hintOverride ? `Re-screening with "${hintOverride}" hint...` : 'Re-screening initiated...',
+        'info'
+      );
       setActiveTab('progress');
     } catch (err) {
       showToast(err.message || 'Failed to start re-screening', 'error');
@@ -341,7 +346,11 @@ export default function ResultsView({
                     <ChevronLeft className="w-4 h-4" />
                   </button>
                   <span className="text-[11px] font-semibold text-slate-700 px-1">
-                    Page {currentPage} of {totalPages}
+                    {doc.hasBackSide
+                      ? currentPage === 1
+                        ? 'Front Side (1/2)'
+                        : 'Back Side (2/2)'
+                      : `Page ${currentPage} of ${totalPages}`}
                   </span>
                   <button
                     type="button"
@@ -475,6 +484,18 @@ export default function ResultsView({
                 </span>
               </div>
               <div className="flex justify-between gap-2 py-1.5 border-b border-slate-50">
+                <span className="text-slate-400 font-medium shrink-0">Classification Status</span>
+                <span
+                  className={`font-bold text-right ${
+                    doc.classificationStatus === 'UNKNOWN DOCUMENT' || doc.classificationStatus === 'MANUAL REVIEW REQUIRED'
+                      ? 'text-amber-700'
+                      : 'text-emerald-700'
+                  }`}
+                >
+                  {doc.classificationStatus || 'IDENTIFIED'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2 py-1.5 border-b border-slate-50">
                 <span className="text-slate-400 font-medium shrink-0">File Format / Size</span>
                 <span className="font-semibold text-slate-800 text-right">
                   {doc.fileKind || doc.mimeType} · {doc.size}
@@ -535,6 +556,11 @@ export default function ResultsView({
                             {field.label}
                           </span>
                           <div className="flex items-center gap-1.5">
+                            {field.value && field.sourceSide && (
+                              <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
+                                {field.sourceSide === 'both' ? 'Front & Back' : field.sourceSide}
+                              </span>
+                            )}
                             {isLowConf ? (
                               <span className="text-[10px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded border border-amber-200 inline-flex items-center gap-1">
                                 <AlertTriangle className="w-2.5 h-2.5" />
@@ -569,61 +595,44 @@ export default function ResultsView({
                     : 'No structured metadata fields detected yet. Use Re-screen below to refresh validation.'}
                 </div>
               )}
-            </div>
 
-            {/* Read-Only Line-by-Line Extracted Text (captures every readable item on any public document) */}
-            {(() => {
-              const ocrLineItems =
-                Array.isArray(doc.extractedMetadata?.extractedLines) && doc.extractedMetadata.extractedLines.length > 0
-                  ? doc.extractedMetadata.extractedLines
-                  : (doc.rawText || '')
-                      .split(/\r?\n/)
-                      .map((t) => t.trim())
-                      .filter(Boolean)
-                      .map((t) => ({ text: t, confidence: null, page: 1 }));
-
-              if (ocrLineItems.length === 0) return null;
-
-              return (
-                <details open className="pt-2 border-t border-slate-100">
-                  <summary className="cursor-pointer select-none flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-slate-500 hover:text-indigo-600">
-                    <span>All Extracted Text Lines (Read-Only)</span>
-                    <span className="text-[11px] font-semibold text-indigo-600 normal-case">
-                      {ocrLineItems.length} line(s) extracted
-                    </span>
-                  </summary>
-                  <div className="mt-2.5 max-h-56 overflow-y-auto rounded-xl border border-slate-200/80 divide-y divide-slate-100 bg-slate-50/50 text-xs">
-                    {ocrLineItems.map((ln, idx) => {
-                      const pct = formatFieldConfidence(ln.confidence);
-                      const isLow = pct !== null && pct < 70;
-                      return (
-                        <div key={idx} className="px-3 py-1.5 flex items-start justify-between gap-3">
-                          <div className="flex items-start gap-2 min-w-0">
-                            <span className="text-[10px] font-mono text-slate-400 shrink-0 mt-0.5">
-                              {String(idx + 1).padStart(2, '0')}
-                            </span>
-                            <span className="text-slate-800 break-words select-text leading-snug">
-                              {ln.text}
-                            </span>
-                          </div>
-                          {pct !== null && (
-                            <span
-                              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded shrink-0 ${
-                                isLow
-                                  ? 'bg-amber-100 text-amber-800 border border-amber-200'
-                                  : 'bg-white text-slate-500 border border-slate-200'
-                              }`}
-                            >
-                              {pct}%
-                            </span>
-                          )}
-                        </div>
-                      );
-                    })}
+              {(doc.classificationStatus === 'UNKNOWN DOCUMENT' ||
+                doc.classificationStatus === 'MANUAL REVIEW REQUIRED' ||
+                doc.detectedCategory === 'Unknown') && (
+                <div className="mt-3 p-3 rounded-xl bg-amber-50/70 border border-amber-200/80 space-y-2">
+                  <p className="text-[11px] font-bold text-amber-900">
+                    Automatic classification was uncertain. Select a Document Type hint to guide re-screening (extracted OCR remains read-only):
+                  </p>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <select
+                      value={fallbackDocType}
+                      onChange={(e) => setFallbackDocType(e.target.value)}
+                      className="flex-1 px-2.5 py-1.5 rounded-lg border border-amber-300 bg-white text-xs text-slate-800 font-medium"
+                    >
+                      <option value="">Select fallback document type...</option>
+                      {DOCUMENT_TYPE_GROUPS.map((grp) => (
+                        <optgroup key={grp.group} label={grp.group}>
+                          {grp.options.map((opt) => (
+                            <option key={`fb-${grp.group}-${opt.value}`} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={!fallbackDocType}
+                      onClick={() => handleRescreen(fallbackDocType)}
+                      className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold disabled:opacity-45 disabled:cursor-not-allowed inline-flex items-center justify-center gap-1.5"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Retry Classification</span>
+                    </button>
                   </div>
-                </details>
-              );
-            })()}
+                </div>
+              )}
+            </div>
 
             {/* Format Checks: Missing / Invalid Fields, Layout, QR/MRZ & Tampering */}
             {formatVal && (
@@ -686,11 +695,17 @@ export default function ResultsView({
 
                   <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/70 space-y-1">
                     {(() => {
+                      const forensicsScore = formatVal.tamperingIndicators?.score ?? 95;
+                      const derivedScoreRisk = (s) => (s < 60 ? 'high' : s < 80 ? 'medium' : 'low');
+                      const forensicsRisk =
+                        formatVal.tamperingIndicators?.riskLevel || derivedScoreRisk(forensicsScore);
                       const overallRisk =
                         formatVal.formatRiskLevel ||
-                        (formatVal.status === 'INCOMPLETE' && (formatVal.missingFields?.length || 0) >= 2
+                        (typeof formatVal.confidenceScore === 'number'
+                          ? derivedScoreRisk(formatVal.confidenceScore)
+                          : formatVal.status === 'INCOMPLETE' && (formatVal.missingFields?.length || 0) >= 2
                           ? 'high'
-                          : formatVal.tamperingIndicators?.riskLevel || 'low');
+                          : forensicsRisk);
                       const badgeCls =
                         overallRisk === 'high'
                           ? 'bg-rose-100 text-rose-700'
@@ -709,8 +724,8 @@ export default function ResultsView({
                             {formatVal.tamperingIndicators?.signals?.length > 0
                               ? formatVal.tamperingIndicators.signals[0]
                               : overallRisk === 'high'
-                              ? `High format risk due to ${formatVal.missingFields?.length || 0} missing required field(s) or validation errors.`
-                              : `Visual forensics: ${formatVal.tamperingIndicators?.riskLevel || 'low'} (score ${formatVal.tamperingIndicators?.score ?? 0}/100).`}
+                              ? `High risk (format score ${formatVal.confidenceScore ?? forensicsScore}/100) due to ${formatVal.missingFields?.length || 0} missing required field(s) or validation errors.`
+                              : `Visual forensics: ${forensicsRisk} risk (score ${forensicsScore}/100).`}
                           </p>
                         </>
                       );
@@ -898,7 +913,7 @@ export default function ResultsView({
                   </div>
 
                   <button
-                    onClick={handleRescreen}
+                    onClick={() => handleRescreen('')}
                     className="text-xs font-semibold text-indigo-600 hover:text-indigo-800 flex items-center gap-1.5"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
@@ -914,7 +929,7 @@ export default function ResultsView({
                   Officer approval actions are restricted to Administrative Officers.
                 </span>
                 <button
-                  onClick={handleRescreen}
+                  onClick={() => handleRescreen('')}
                   className="text-xs font-semibold text-indigo-600 hover:text-indigo-800 flex items-center gap-1.5"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />

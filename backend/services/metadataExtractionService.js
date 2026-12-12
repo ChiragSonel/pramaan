@@ -1,3 +1,5 @@
+import { classifyDocumentUniversal, hasUsableTextDensity } from './documentClassifierService.js';
+
 /**
  * Universal Document Classification & Dynamic Metadata Extraction Service.
  * Combines spatial bounding-box OCR lines with dynamic schema rules and
@@ -87,7 +89,7 @@ function toNormalizedConf(rawConf, fallback = 0.82) {
   return n > 1 ? Math.min(0.99, n / 100) : Math.max(0.05, Math.min(0.99, n));
 }
 
-function buildField(key, label, result) {
+function buildField(key, label, result, sourceSide = null) {
   const val = result?.value || null;
   const { confidence, status } = classifyFieldStatus(result?.confidence, val);
   return {
@@ -95,7 +97,8 @@ function buildField(key, label, result) {
     label,
     value: val,
     confidence,
-    status
+    status,
+    sourceSide: val ? result?.sourceSide || sourceSide || 'front' : null
   };
 }
 
@@ -315,7 +318,7 @@ function extractMultilineAddress(ocrLines, textLines) {
         let prevBottom = labelBox[3];
         const lineH = Math.max(12, labelBox[3] - labelBox[1]);
 
-        for (let j = i + 1; j < Math.min(ocrLines.length, i + 5); j++) {
+        for (let j = i + 1; j < Math.min(ocrLines.length, i + 6); j++) {
           const next = ocrLines[j];
           if (next.page !== line.page) break;
           const nBox = next.box || [0, 0, 500, 20];
@@ -333,7 +336,7 @@ function extractMultilineAddress(ocrLines, textLines) {
           parts.push(cleaned);
           confs.push(toNormalizedConf(next.confidence, 0.85));
           prevBottom = nBox[3];
-          if (/\b\d{5,6}\b/.test(cleaned)) break;
+          if (/\b[1-9]\d{5}\b/.test(cleaned)) break;
         }
 
         const joined = cleanValue(parts.join(', ').replace(/,\s*,+/g, ', '));
@@ -351,18 +354,35 @@ function extractMultilineAddress(ocrLines, textLines) {
       const first = cleanValue(match[1]);
       if (first) parts.push(first);
 
-      for (let j = i + 1; j < Math.min(textLines.length, i + 4); j++) {
+      for (let j = i + 1; j < Math.min(textLines.length, i + 5); j++) {
         if ((textLines[j].includes(':') && !/^(?:s\/o|d\/o|w\/o|c\/o)\b/i.test(textLines[j])) || ADDRESS_STOP_LABEL_PATTERN.test(textLines[j])) break;
         const nextPart = cleanValue(textLines[j]);
         if (!nextPart) break;
         parts.push(nextPart);
-        if (/\b\d{5,6}\b/.test(nextPart)) break;
+        if (/\b[1-9]\d{5}\b/.test(nextPart)) break;
       }
 
       const joined = cleanValue(parts.join(', ').replace(/,\s*,+/g, ', '));
       if (joined) {
         return { value: joined, confidence: 0.84 };
       }
+    }
+  }
+
+  // Fallback for Aadhaar/ID back sides when "Address:" header is missing/noisy: capture S/O..PIN block
+  const relationRe = /^(?:s\/o|d\/o|w\/o|c\/o)\b[:.\-\s]+/i;
+  for (let i = 0; i < textLines.length; i++) {
+    if (!relationRe.test(textLines[i])) continue;
+    const parts = [cleanValue(textLines[i])].filter(Boolean);
+    let hasPin = /\b[1-9]\d{5}\b/.test(textLines[i]);
+    for (let j = i + 1; j < Math.min(textLines.length, i + 6) && !hasPin; j++) {
+      const cand = cleanValue(textLines[j]);
+      if (!cand || ADDRESS_STOP_LABEL_PATTERN.test(cand) || /\bvid\b|\b\d{4}\s\d{4}\s\d{4}\b/i.test(cand)) break;
+      parts.push(cand);
+      if (/\b[1-9]\d{5}\b/.test(cand)) hasPin = true;
+    }
+    if (hasPin && parts.length >= 1) {
+      return { value: parts.join(', ').replace(/,\s*,+/g, ', '), confidence: 0.82 };
     }
   }
 
@@ -392,313 +412,32 @@ export function computeOcrExtractionConfidence(text, rawOcrConfidence = null) {
   return Math.max(10, Math.min(99, clarityScore));
 }
 
-function hasUsableTextDensity(text) {
-  const trimmed = (text || '').trim();
-  if (trimmed.length < 16) return false;
-  const alphaNumWords = trimmed.split(/\s+/).filter((w) => /[A-Za-z0-9\u0900-\u097F]{2,}/.test(w));
-  return alphaNumWords.length >= 2;
-}
-
 /**
  * Classifies a document into category and specific documentType from extracted OCR content.
  */
-export function classifyDocument(text, originalName = '') {
-  if (!hasUsableTextDensity(text)) {
-    return {
-      category: 'Unknown',
-      documentType: 'Unknown Document',
-      classificationConfidence: 30
-    };
-  }
-
-  const lower = text.toLowerCase();
-  const fileLower = (originalName || '').toLowerCase();
-
-  const candidates = [
-    {
-      category: 'Financial',
-      documentType: 'Bank Statement',
-      score:
-        (lower.includes('bank statement') || lower.includes('statement of account') || lower.includes('account statement') ? 5 : 0) +
-        (lower.includes('opening balance') ? 4 : 0) +
-        (lower.includes('closing balance') ? 4 : 0) +
-        (lower.includes('statement period') ? 3 : 0) +
-        (lower.includes('ifsc') || lower.includes('account number') || lower.includes('account no') ? 2 : 0) +
-        (lower.includes('debit') && lower.includes('credit') ? 2 : 0) +
-        (fileLower.includes('bank') || fileLower.includes('statement') ? 1 : 0)
-    },
-    {
-      category: 'Financial',
-      documentType: 'Salary Slip',
-      score:
-        (lower.includes('salary slip') || lower.includes('payslip') || lower.includes('pay slip') ? 6 : 0) +
-        (lower.includes('basic salary') || lower.includes('basic pay') ? 4 : 0) +
-        (lower.includes('gross salary') || lower.includes('gross earnings') ? 4 : 0) +
-        (lower.includes('net salary') || lower.includes('net pay') ? 4 : 0) +
-        (lower.includes('pay period') || lower.includes('designation') ? 2 : 0) +
-        (lower.includes('employee id') || lower.includes('emp id') ? 2 : 0) +
-        (fileLower.includes('salary') || fileLower.includes('payslip') ? 1 : 0)
-    },
-    {
-      category: 'Financial',
-      documentType: 'Invoice / Receipt',
-      score:
-        (lower.includes('tax invoice') || lower.includes('invoice no') || lower.includes('invoice number') ? 5 : 0) +
-        (lower.includes('receipt no') || lower.includes('payment receipt') ? 5 : 0) +
-        (lower.includes('seller') || lower.includes('bill to') || lower.includes('buyer') ? 3 : 0) +
-        (lower.includes('total amount') || lower.includes('grand total') || lower.includes('subtotal') ? 3 : 0) +
-        (lower.includes('tax amount') || lower.includes('gstin') || lower.includes('gst') ? 2 : 0) +
-        (lower.includes('due date') || lower.includes('invoice date') ? 2 : 0) +
-        (fileLower.includes('invoice') || fileLower.includes('receipt') ? 1 : 0)
-    },
-    {
-      category: 'Educational',
-      documentType: 'Mark Sheet',
-      score:
-        (lower.includes('mark sheet') || lower.includes('marksheet') || lower.includes('marks statement') || lower.includes('grade sheet') ? 6 : 0) +
-        (lower.includes('marks obtained') || lower.includes('max marks') || lower.includes('total marks') ? 4 : 0) +
-        (lower.includes('subject code') || lower.includes('subject name') || lower.includes('credits') ? 4 : 0) +
-        (lower.includes('cgpa') || lower.includes('sgpa') || lower.includes('percentage') ? 3 : 0) +
-        (lower.includes('roll number') || lower.includes('roll no') || lower.includes('semester') ? 2 : 0) +
-        (lower.includes('subjects') || lower.includes('passing year') || /result\s*:\s*(?:pass|fail)/i.test(text) ? 2 : 0)
-    },
-    {
-      category: 'Educational',
-      documentType: 'Transcript',
-      score:
-        (lower.includes('official transcript') || lower.includes('academic transcript') || lower.includes('transcript') ? 6 : 0) +
-        (lower.includes('credit hours') || lower.includes('gpa') ? 3 : 0) +
-        (lower.includes('student name') || lower.includes('registration no') ? 2 : 0)
-    },
-    {
-      category: 'Educational',
-      documentType: 'Degree Certificate',
-      score:
-        (lower.includes('degree certificate') || lower.includes('provisional certificate') || lower.includes('conferred upon') ? 7 : 0) +
-        ((lower.includes('bachelor of') || lower.includes('master of') || lower.includes('doctor of philosophy')) &&
-        !lower.includes('subject code') &&
-        !lower.includes('sgpa')
-          ? 5
-          : 0) +
-        (lower.includes('university') || lower.includes('institution') || lower.includes('convocation') ? 3 : 0) +
-        (lower.includes('student name') || lower.includes('passing year') || lower.includes('roll no') ? 2 : 0)
-    },
-    {
-      category: 'Educational',
-      documentType: 'School Certificate',
-      score:
-        (lower.includes('transfer certificate') || lower.includes('bonafide certificate') || lower.includes('school certificate') ? 6 : 0) +
-        (lower.includes('student name') && (lower.includes('school') || lower.includes('principal') || lower.includes('class')) ? 4 : 0)
-    },
-    {
-      category: 'Identity',
-      documentType: 'Aadhaar Card',
-      score:
-        (lower.includes('aadhaar') || lower.includes('uidai') || lower.includes('unique identification') || text.includes('आधार') ? 6 : 0) +
-        (/\b\d{4}\s\d{4}\s\d{4}\b/.test(text) ? 4 : 0) +
-        (lower.includes('date of birth') || lower.includes('dob') || text.includes('जन्म') ? 2 : 0)
-    },
-    {
-      category: 'Identity',
-      documentType: 'PAN Card',
-      score:
-        (lower.includes('permanent account number') || lower.includes('income tax department') ? 6 : 0) +
-        (/\b[A-Z]{5}\d{4}[A-Z]\b/.test(text) ? 5 : 0) +
-        (lower.includes('pan card') || lower.includes('pan no') ? 4 : 0)
-    },
-    {
-      category: 'Identity',
-      documentType: 'Passport',
-      score:
-        (lower.includes('passport') ? 6 : 0) +
-        (lower.includes('passport no') || lower.includes('place of birth') || lower.includes('nationality') ? 4 : 0) +
-        (lower.includes('expiry date') || lower.includes('date of expiry') ? 2 : 0)
-    },
-    {
-      category: 'Identity',
-      documentType: 'Voter ID',
-      score:
-        (lower.includes('election commission of india') || lower.includes('elector photo identity') || lower.includes('voter id') ? 7 : 0) +
-        (/\b[A-Z]{3}\d{7}\b/.test(text) ? 5 : 0) +
-        (lower.includes('elector') && (lower.includes('constituency') || lower.includes('father')) ? 3 : 0)
-    },
-    {
-      category: 'Identity',
-      documentType: 'Driving Licence',
-      score:
-        (lower.includes('driving licence') || lower.includes('driving license') || lower.includes('driver license') ? 7 : 0) +
-        (lower.includes('dl no') || lower.includes('class of vehicle') || lower.includes('transport authority') || lower.includes('valid till') ? 4 : 0)
-    },
-    {
-      category: 'Identity',
-      documentType: 'Identity Document',
-      score:
-        (lower.includes('identity card') || lower.includes('national id') || text.includes('पहचान पत्र') ? 5 : 0) +
-        ((lower.includes('date of birth') || lower.includes('dob') || text.includes('जन्म तिथि')) &&
-        (lower.includes('gender') || lower.includes('document number') || lower.includes('id number') || text.includes('नाम'))
-          ? 4
-          : 0)
-    },
-    {
-      category: 'Government Certificate',
-      documentType: 'Birth Certificate',
-      score:
-        (lower.includes('birth certificate') || lower.includes('certificate of birth') || lower.includes('registration of birth') ? 8 : 0) +
-        (lower.includes('date of birth') && (lower.includes('place of birth') || lower.includes('municipal') || lower.includes('registrar')) ? 4 : 0)
-    },
-    {
-      category: 'Government Certificate',
-      documentType: 'Caste Certificate',
-      score:
-        (lower.includes('caste certificate') || lower.includes('community certificate') ? 8 : 0) +
-        (lower.includes('scheduled caste') || lower.includes('scheduled tribe') || lower.includes('obc') || lower.includes('tehsildar') ? 3 : 0)
-    },
-    {
-      category: 'Government Certificate',
-      documentType: 'Domicile Certificate',
-      score:
-        (lower.includes('domicile certificate') ? 8 : 0) +
-        (lower.includes('permanent resident') || lower.includes('tehsildar') || lower.includes('district magistrate') ? 3 : 0)
-    },
-    {
-      category: 'Government Certificate',
-      documentType: 'Income Certificate',
-      score:
-        (lower.includes('income certificate') ? 8 : 0) +
-        (lower.includes('annual income') || lower.includes('family income') || lower.includes('tehsildar') ? 4 : 0)
-    },
-    {
-      category: 'Government Certificate',
-      documentType: 'Residence Certificate',
-      score:
-        (lower.includes('residence certificate') || lower.includes('residential certificate') ? 8 : 0) +
-        (lower.includes('residing at') || lower.includes('tehsildar') ? 3 : 0)
-    },
-    {
-      category: 'Transport',
-      documentType: 'Vehicle RC',
-      score:
-        (lower.includes('certificate of registration') || lower.includes('registration certificate') && (lower.includes('chassis') || lower.includes('engine') || lower.includes('vehicle')) ? 8 : 0) +
-        (lower.includes('vehicle rc') || lower.includes('registering authority') || lower.includes('chassis no') ? 6 : 0) +
-        (/\b[A-Z]{2}[- ]?\d{1,2}[- ]?[A-Z]{1,3}[- ]?\d{4}\b/.test(text) && (lower.includes('chassis') || lower.includes('fuel') || lower.includes('owner')) ? 4 : 0)
-    },
-    {
-      category: 'Transport',
-      documentType: 'Motor Insurance Policy',
-      score:
-        ((lower.includes('motor') || lower.includes('vehicle') || lower.includes('two wheeler') || lower.includes('private car')) && lower.includes('insurance') ? 7 : 0) +
-        (lower.includes('policy no') || lower.includes('idv') || lower.includes('third party') ? 4 : 0)
-    },
-    {
-      category: 'Transport',
-      documentType: 'PUC Certificate',
-      score:
-        (lower.includes('pollution under control') || lower.includes('puc certificate') || lower.includes('puc no') ? 8 : 0) +
-        (lower.includes('emission') && (lower.includes('co') || lower.includes('hc') || lower.includes('vehicle')) ? 4 : 0)
-    },
-    {
-      category: 'Transport',
-      documentType: 'Vehicle Permit / Fitness Certificate',
-      score:
-        (lower.includes('fitness certificate') || lower.includes('goods carriage permit') || lower.includes('national permit') || lower.includes('vehicle permit') ? 8 : 0) +
-        (lower.includes('chassis') || lower.includes('permit no') || lower.includes('rto') ? 3 : 0)
-    },
-    {
-      category: 'Business',
-      documentType: 'GST Registration Certificate',
-      score:
-        (lower.includes('gst registration') || lower.includes('goods and services tax') || lower.includes('form gst reg') ? 7 : 0) +
-        (/\b[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b/.test(text) ? 5 : 0)
-    },
-    {
-      category: 'Business',
-      documentType: 'Udyam Registration Certificate',
-      score:
-        (lower.includes('udyam registration') || lower.includes('msme') && lower.includes('udyam') ? 7 : 0) +
-        (/\bUDYAM-[A-Z]{2}-\d{2}-\d{7}\b/i.test(text) ? 5 : 0)
-    },
-    {
-      category: 'Business',
-      documentType: 'Company Registration Certificate',
-      score:
-        (lower.includes('certificate of incorporation') || lower.includes('company registration') ? 7 : 0) +
-        (lower.includes('corporate identity number') || lower.includes('cin:') || lower.includes('registrar of companies') ? 5 : 0) +
-        (lower.includes('llp') || lower.includes('private limited') ? 2 : 0)
-    },
-    {
-      category: 'Business',
-      documentType: 'Business Licence',
-      score:
-        (lower.includes('business licence') || lower.includes('business license') || lower.includes('trade licence') || lower.includes('trade license') ? 8 : 0) +
-        (lower.includes('licensing authority') || lower.includes('permit no') ? 4 : 0)
-    },
-    {
-      category: 'Legal',
-      documentType: 'Affidavit',
-      score:
-        (lower.includes('affidavit') || lower.includes('solemnly affirm') || lower.includes('deponent') ? 7 : 0) +
-        (lower.includes('notary') || lower.includes('sworn before') ? 3 : 0)
-    },
-    {
-      category: 'Legal',
-      documentType: 'Legal Notice',
-      score:
-        (lower.includes('legal notice') || lower.includes('cease and desist') ? 7 : 0) +
-        (lower.includes('advocate') || lower.includes('under instructions') ? 3 : 0)
-    },
-    {
-      category: 'Legal',
-      documentType: 'Legal Contract / Agreement',
-      score:
-        (lower.includes('agreement') || lower.includes('contract') ? 4 : 0) +
-        (lower.includes('parties') || (lower.includes('between') && lower.includes('and')) ? 3 : 0) +
-        (lower.includes('effective date') || lower.includes('governing law') || lower.includes('witnesseth') || lower.includes('terms and conditions') ? 4 : 0) +
-        (lower.includes('reference number') || lower.includes('ref no') ? 1 : 0)
-    },
-    {
-      category: 'General',
-      documentType: 'Resume / CV',
-      score:
-        (lower.includes('curriculum vitae') || lower.includes('resume') ? 5 : 0) +
-        (lower.includes('work experience') || lower.includes('experience') ? 2 : 0) +
-        (lower.includes('education') && lower.includes('skills') ? 3 : 0)
-    },
-    {
-      category: 'General',
-      documentType: 'Application / Form',
-      score:
-        (lower.includes('application form') || lower.includes('form no') || lower.includes('applicant') ? 5 : 0) +
-        (lower.includes('declaration') || lower.includes('application date') ? 2 : 0)
-    },
-    {
-      category: 'General',
-      documentType: 'Letter',
-      score:
-        (lower.includes('dear sir') || lower.includes('dear madam') || lower.includes('to whom it may concern') ? 5 : 0) +
-        (lower.includes('yours sincerely') || lower.includes('yours faithfully') || lower.includes('subject:') ? 3 : 0)
-    }
-  ];
-
-  candidates.sort((a, b) => b.score - a.score);
-  const best = candidates[0];
-
-  if (!best || best.score < 4) {
-    return {
-      category: 'General',
-      documentType: 'General Document',
-      classificationConfidence: 60
-    };
-  }
-
+export function classifyDocument(text, originalName = '', extra = {}) {
+  const res = classifyDocumentUniversal({
+    text,
+    frontText: extra.frontText || '',
+    backText: extra.backText || '',
+    originalName,
+    visualFeatures: extra.visualFeatures || {},
+    forensics: extra.forensics || {},
+    documentTypeHint: extra.documentTypeHint || ''
+  });
   return {
-    category: best.category,
-    documentType: best.documentType,
-    classificationConfidence: Math.min(98, 62 + best.score * 4)
+    category: res.category,
+    documentType: res.documentType,
+    classificationConfidence: res.classificationConfidencePct,
+    classificationConfidenceFloat: res.classificationConfidence,
+    classificationStatus: res.classificationStatus,
+    reason: res.reason,
+    topCandidates: res.topCandidates
   };
 }
 
 function extractUnlabeledIdName(ocrLines, textLines, documentType) {
-  if (!['Aadhaar Card', 'PAN Card', 'Identity Document'].includes(documentType)) {
+  if (!['Aadhaar Card', 'PAN Card', 'Voter ID', 'Driving Licence', 'Identity Document'].includes(documentType)) {
     return { value: null, confidence: null };
   }
 
@@ -708,39 +447,39 @@ function extractUnlabeledIdName(ocrLines, textLines, documentType) {
       : (textLines || []).map((t) => ({ text: String(t || ''), confidence: 0.82 }));
 
   let anchorIdx = lines.findIndex((l) =>
-    /(?:date\s*of\s*birth|d\.?o\.?b\.?|year\s*of\s*birth|जन्म\s*तिथि|^\s*(?:19|20)\d{2}[\/\-]\d{2}[\/\-]\d{2}\s*$|^\s*\d{2}[\/\-]\d{2}[\/\-](?:19|20)\d{2}\s*$)/i.test(
+    /(?:date\s*of\s*birth|d\.?[o0]\.?[b8]\.?|00[b8]|year\s*of\s*birth|जन्म\s*तिथि|^\s*(?:19|20)\d{2}[\/\-]\d{2}[\/\-]\d{2}\s*$|^\s*\d{2}[\/\-]\d{2}[\/\-](?:19|20)\d{2}\s*$)/i.test(
       l.text
     )
   );
   if (anchorIdx <= 0) {
     anchorIdx = lines.findIndex((l) => /\b(?:male|female|transgender)\b/i.test(l.text));
   }
-  if (anchorIdx <= 0) return { value: null, confidence: null };
 
   const boilerplateRe =
-    /\b(government|india|govt|unique|identification|authority|uidai|aadhaar|aadhar|mera|pehchan|income|tax|department|permanent|account|number|card|male|female|transgender|dob|birth|issued|download|address|enrolment|enrollment|vid|help|gov|org)\b/i;
+    /\b(government|india|govt|unique|identification|authority|uidai|aadhaar|aadhar|mera|pehchan|income|tax|department|permanent|account|number|card|male|female|transgender|dob|birth|issued|download|address|enrolment|enrollment|vid|help|gov|org|election|commission|driving|licence|license|republic)\b/i;
 
-  for (let i = anchorIdx - 1; i >= Math.max(0, anchorIdx - 4); i--) {
-    let raw = lines[i].text.trim();
-    if (!raw) continue;
-    // If bilingual line combined Hindi and English segments, inspect the English portion
-    if (/[\u0900-\u097F]/.test(raw) && /[A-Za-z]{2,}/.test(raw)) {
-      const latinSeg = raw.replace(/[\u0900-\u097F|]+/g, ' ').trim();
-      if (latinSeg) raw = latinSeg;
+  if (anchorIdx > 0) {
+    for (let i = anchorIdx - 1; i >= Math.max(0, anchorIdx - 4); i--) {
+      let raw = lines[i].text.trim();
+      if (!raw) continue;
+      if (/[\u0900-\u097F]/.test(raw) && /[A-Za-z]{2,}/.test(raw)) {
+        const latinSeg = raw.replace(/[\u0900-\u097F|]+/g, ' ').trim();
+        if (latinSeg) raw = latinSeg;
+      }
+      const cleaned = cleanValue(raw);
+      if (!cleaned || cleaned.length < 3 || cleaned.length > 50) continue;
+      if (/\d|:/.test(cleaned) || boilerplateRe.test(cleaned)) continue;
+      if (!/^[A-Za-z][A-Za-z.'\s]{2,48}$/.test(cleaned)) continue;
+
+      const words = cleaned.split(/\s+/).filter(Boolean);
+      if (words.length < 1 || words.length > 5 || !words.some((w) => w.length >= 2)) continue;
+      if (lines[i].confidence < 0.65) continue;
+
+      return {
+        value: cleaned,
+        confidence: Number((lines[i].confidence * 0.92).toFixed(2))
+      };
     }
-    const cleaned = cleanValue(raw);
-    if (!cleaned || cleaned.length < 3 || cleaned.length > 50) continue;
-    if (/\d|:/.test(cleaned) || boilerplateRe.test(cleaned)) continue;
-    if (!/^[A-Za-z][A-Za-z.'\s]{2,48}$/.test(cleaned)) continue;
-
-    const words = cleaned.split(/\s+/).filter(Boolean);
-    if (words.length < 1 || words.length > 5 || !words.some((w) => w.length >= 2)) continue;
-    if (lines[i].confidence < 0.70) continue;
-
-    return {
-      value: cleaned,
-      confidence: Number((lines[i].confidence * 0.92).toFixed(2))
-    };
   }
 
   return { value: null, confidence: null };
@@ -779,8 +518,8 @@ function extractIdentityFields(text, textLines, ocrLines, documentType) {
     ocrLines,
     textLines,
     text,
-    ['date of birth', 'dob', 'd.o.b', 'birth date', 'year of birth', 'जन्म तिथि'],
-    /(?:^|[\s/|])(?:date\s*of\s*birth|d\.?o\.?b\.?|year\s*of\s*birth|जन्म\s*तिथि)\s*[:\-–—]?\s*(\d{2}[\/\-]\d{2}[\/\-]\d{2,4}|\d{4}[\/\-]\d{2}[\/\-]\d{2})/i
+    ['date of birth', 'dob', 'd0b', '008', 'd.o.b', 'birth date', 'year of birth', 'जन्म तिथि'],
+    /(?:^|[\s/|])(?:date\s*of\s*birth|d\.?[o0]\.?[b8]\.?|00[b8]|year\s*of\s*birth|जन्म\s*तिथि)\s*[:\-–—]?\s*(\d{2}[\/\-]\d{2}[\/\-]\d{2,4}|\d{4}[\/\-]\d{2}[\/\-]\d{2})/i
   );
   if (!dob.value && documentType === 'Aadhaar Card') {
     dob = extractFirstRegex(
@@ -825,9 +564,11 @@ function extractIdentityFields(text, textLines, ocrLines, documentType) {
     'पहचान संख्या'
   ]);
   if (!docNumber.value && documentType === 'Aadhaar Card') {
-    docNumber = extractFirstRegex(text, /\b(\d{4}\s\d{4}\s\d{4})\b/, 1, ocrLines, 0.84);
+    // Strip 16-digit VID lines so VID is never mistaken for the 12-digit Aadhaar number
+    const textWithoutVid = text.replace(/(?:vid\s*[:\-]?\s*)?\b\d{4}\s?\d{4}\s?\d{4}\s?\d{4}\b/gi, ' ');
+    docNumber = extractFirstRegex(textWithoutVid, /\b([2-9]\d{3}\s?\d{4}\s?\d{4})\b/, 1, ocrLines, 0.86);
     if (!docNumber.value) {
-      docNumber = extractFirstRegex(text, /\b([xX*]{4,8}\s?\d{4})\b/, 1, ocrLines, 0.84);
+      docNumber = extractFirstRegex(textWithoutVid, /\b((?:[xX*]{4}\s?){1,2}\d{4})\b/, 1, ocrLines, 0.85);
     }
   } else if (!docNumber.value && documentType === 'PAN Card') {
     docNumber = extractFirstRegex(text, /\b([A-Z]{5}\d{4}[A-Z])\b/, 1, ocrLines, 0.88);
@@ -837,6 +578,26 @@ function extractIdentityFields(text, textLines, ocrLines, documentType) {
     docNumber = extractFirstRegex(text, /\b([A-Z]{3}\d{7})\b/, 1, ocrLines, 0.86);
   } else if (!docNumber.value && documentType === 'Driving Licence') {
     docNumber = extractFirstRegex(text, /\b([A-Z]{2}[- ]?\d{2}[- ]?(?:19|20)\d{2}\d{7})\b/, 1, ocrLines, 0.85);
+  }
+
+  // Passport TD3 MRZ fallback extraction when printed lines are blurred
+  if (documentType === 'Passport') {
+    const compactLines = textLines.map((l) => l.replace(/\s+/g, '').toUpperCase());
+    const l2 = compactLines.find((l) => /^[A-Z0-9<]{9}\d[A-Z]{3}\d{7}[MF<]\d{7}/.test(l));
+    if (l2) {
+      if (!docNumber.value) {
+        const mrzPassNo = l2.slice(0, 9).replace(/<+$/, '');
+        if (mrzPassNo) docNumber = { value: mrzPassNo, confidence: 0.85 };
+      }
+      if (!dob.value && /^\d{6}$/.test(l2.slice(13, 19))) {
+        const yy = Number(l2.slice(13, 15));
+        const yyyy = yy <= 26 ? 2000 + yy : 1900 + yy;
+        dob = { value: `${l2.slice(17, 19)}/${l2.slice(15, 17)}/${yyyy}`, confidence: 0.84 };
+      }
+      if (!gender.value && (l2[20] === 'M' || l2[20] === 'F')) {
+        gender = { value: l2[20] === 'M' ? 'Male' : 'Female', confidence: 0.84 };
+      }
+    }
   }
 
   const address = extractMultilineAddress(ocrLines, textLines);
@@ -1079,6 +840,74 @@ function extractEducationalFields(text, textLines, ocrLines) {
     buildField('subjects', 'Subjects', subjects),
     buildField('marksGrades', 'Marks / Percentage', marks),
     buildField('passingYear', 'Passing Year', passingYear)
+  ];
+}
+
+function extractTaxDocumentFields(text, textLines, ocrLines) {
+  const taxpayerName = extractSpatialLabeledField(ocrLines, textLines, [
+    'name of assessee',
+    'name of employee',
+    'taxpayer name',
+    'assessee name',
+    'name'
+  ]);
+  let pan = extractSpatialLabeledField(ocrLines, textLines, ['pan of assessee', 'pan of employee', 'pan', 'permanent account number']);
+  if (!pan.value) {
+    pan = extractFirstRegex(text, /\b([A-Z]{3}[PCHABGJLFT][A-Z]\d{4}[A-Z])\b/, 1, ocrLines, 0.88);
+  }
+  const ackNumber = extractSpatialLabeledField(ocrLines, textLines, [
+    'acknowledgement number',
+    'acknowledgement no',
+    'certificate no',
+    'challan no',
+    'bsr code'
+  ]);
+  const assessmentYear = extractSpatialLabeledField(ocrLines, textLines, [
+    'assessment year',
+    'a.y.',
+    'financial year',
+    'f.y.'
+  ]);
+  const totalIncome = extractAmountByLabels(ocrLines, textLines, text, ['gross total income', 'total income', 'taxable income']);
+  const taxPaid = extractAmountByLabels(ocrLines, textLines, text, ['tax payable', 'total tax paid', 'total tax deducted', 'net tax payable']);
+
+  return [
+    buildField('fullName', 'Taxpayer / Assessee Name', taxpayerName),
+    buildField('documentNumber', 'PAN / Reference No', pan.value ? pan : ackNumber),
+    buildField('assessmentYear', 'Assessment / Financial Year', assessmentYear),
+    buildField('totalIncome', 'Gross / Taxable Income', totalIncome),
+    buildField('taxAmount', 'Tax Paid / Payable', taxPaid)
+  ];
+}
+
+function extractRationCardFields(text, textLines, ocrLines) {
+  const headName = extractSpatialLabeledField(ocrLines, textLines, [
+    'head of family',
+    'cardholder name',
+    'beneficiary name',
+    'name',
+    'मुखिया का नाम'
+  ]);
+  const cardNo = extractSpatialLabeledField(ocrLines, textLines, [
+    'ration card no',
+    'ration card number',
+    'card no',
+    'rc no',
+    'राशन कार्ड संख्या'
+  ]);
+  let cardType = extractSpatialLabeledField(ocrLines, textLines, ['card type', 'category', 'scheme']);
+  if (!cardType.value) {
+    cardType = extractFirstRegex(text, /\b(AAY|PHH|BPL|APL|Antyodaya|Priority Household)\b/i, 1, ocrLines, 0.82);
+  }
+  const authority = extractSpatialLabeledField(ocrLines, textLines, ['issuing authority', 'fps', 'fair price shop', 'district', 'food & civil supplies']);
+  const address = extractMultilineAddress(ocrLines, textLines);
+
+  return [
+    buildField('fullName', 'Head of Family', headName),
+    buildField('documentNumber', 'Ration Card Number', cardNo),
+    buildField('cardType', 'Card Category / Scheme', cardType),
+    buildField('issuingAuthority', 'Issuing Authority / District', authority),
+    buildField('address', 'Address', address)
   ];
 }
 
@@ -1465,46 +1294,234 @@ function buildFieldsMap(fields) {
       label: f.label,
       value: f.value,
       confidence: f.confidence,
-      status: f.status
+      status: f.status,
+      sourceSide: f.sourceSide || null
     };
   }
   return map;
 }
 
-function extractDeterministicMetadata(text, originalName, rawOcrConfidence, ocrLines = []) {
-  const { category, documentType, classificationConfidence } = classifyDocument(text, originalName);
-  const textLines = normalizeLines(text);
-  const ocrConfidence = computeOcrExtractionConfidence(text, rawOcrConfidence);
+function toSnakeKey(camelKey = '') {
+  return String(camelKey)
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase();
+}
 
-  let fields = [];
+function extractFieldsForType(category, documentType, text, textLines, ocrLines) {
+  if (documentType === 'Ration Card') {
+    return extractRationCardFields(text, textLines, ocrLines);
+  }
+  if (documentType === 'Tax Document') {
+    return extractTaxDocumentFields(text, textLines, ocrLines);
+  }
   if (category === 'Identity') {
-    fields = extractIdentityFields(text, textLines, ocrLines, documentType);
-  } else if (category === 'Educational') {
-    fields = extractEducationalFields(text, textLines, ocrLines);
-  } else if (documentType === 'Bank Statement') {
-    fields = extractBankStatementFields(text, textLines, ocrLines);
-  } else if (documentType === 'Invoice / Receipt') {
-    fields = extractInvoiceFields(text, textLines, ocrLines);
-  } else if (documentType === 'Salary Slip') {
-    fields = extractSalarySlipFields(text, textLines, ocrLines);
-  } else if (category === 'Business') {
-    fields = extractBusinessFields(text, textLines, ocrLines);
-  } else if (category === 'Government Certificate') {
-    fields = extractGovernmentCertificateFields(text, textLines, ocrLines);
-  } else if (category === 'Transport') {
-    fields = extractTransportFields(text, textLines, ocrLines);
-  } else if (category === 'Legal') {
-    fields = extractLegalFields(text, textLines, ocrLines);
-  } else {
-    fields = extractGeneralFields(text, textLines, ocrLines);
+    return extractIdentityFields(text, textLines, ocrLines, documentType);
+  }
+  if (category === 'Educational') {
+    return extractEducationalFields(text, textLines, ocrLines);
+  }
+  if (documentType === 'Bank Statement') {
+    return extractBankStatementFields(text, textLines, ocrLines);
+  }
+  if (documentType === 'Invoice / Receipt') {
+    return extractInvoiceFields(text, textLines, ocrLines);
+  }
+  if (documentType === 'Salary Slip') {
+    return extractSalarySlipFields(text, textLines, ocrLines);
+  }
+  if (category === 'Business') {
+    return extractBusinessFields(text, textLines, ocrLines);
+  }
+  if (category === 'Government Certificate') {
+    return extractGovernmentCertificateFields(text, textLines, ocrLines);
+  }
+  if (category === 'Transport') {
+    return extractTransportFields(text, textLines, ocrLines);
+  }
+  if (category === 'Legal') {
+    return extractLegalFields(text, textLines, ocrLines);
+  }
+  if (category === 'Unknown') {
+    return [];
+  }
+  return extractGeneralFields(text, textLines, ocrLines);
+}
+
+function normalizeForDedupe(val = '') {
+  return String(val || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0900-\u097F]/g, '');
+}
+
+function mergeDualSideFields({ category, documentType, text, ocrLines, frontText, backText, forensics }) {
+  const hasBack = Boolean(String(backText || '').trim()) || (ocrLines || []).some((l) => l.side === 'back');
+
+  if (!hasBack) {
+    const singleLines = normalizeLines(text);
+    const fields = extractFieldsForType(category, documentType, text, singleLines, ocrLines).map((f) => ({
+      ...f,
+      sourceSide: f.value ? 'front' : null
+    }));
+    return applyQrCorroboration(fields, documentType, forensics);
   }
 
-  return {
+  const frontLinesArr = (ocrLines || []).filter((l) => l.side !== 'back');
+  const backLinesArr = (ocrLines || []).filter((l) => l.side === 'back');
+  const frontTextFinal = frontText || frontLinesArr.map((l) => l.text).join('\n');
+  const backTextFinal = backText || backLinesArr.map((l) => l.text).join('\n');
+
+  const frontFields = extractFieldsForType(
     category,
     documentType,
-    classificationConfidence,
+    frontTextFinal,
+    normalizeLines(frontTextFinal),
+    frontLinesArr
+  );
+  const backFields = extractFieldsForType(
+    category,
+    documentType,
+    backTextFinal,
+    normalizeLines(backTextFinal),
+    backLinesArr
+  );
+  const combinedFields = extractFieldsForType(
+    category,
+    documentType,
+    text,
+    normalizeLines(text),
+    ocrLines
+  );
+
+  const merged = [];
+  const count = Math.max(frontFields.length, backFields.length, combinedFields.length);
+  const byKey = new Map();
+
+  const indexList = (list, sideName) => {
+    for (const f of list) {
+      if (!byKey.has(f.key)) byKey.set(f.key, { key: f.key, label: f.label });
+      byKey.get(f.key)[sideName] = f;
+    }
+  };
+  indexList(frontFields, 'front');
+  indexList(backFields, 'back');
+  indexList(combinedFields, 'combined');
+
+  for (const entry of byKey.values()) {
+    const f = entry.front;
+    const b = entry.back;
+    const c = entry.combined;
+
+    if (f?.value && b?.value) {
+      const fNorm = normalizeForDedupe(f.value);
+      const bNorm = normalizeForDedupe(b.value);
+      const sameValue = fNorm === bNorm || fNorm.includes(bNorm) || bNorm.includes(fNorm);
+      const pick = (b.confidence || 0) > (f.confidence || 0) + 0.05 || b.value.length > f.value.length * 1.25 ? b : f;
+      merged.push({
+        ...pick,
+        sourceSide: sameValue ? 'both' : pick === f ? 'front' : 'back'
+      });
+    } else if (f?.value) {
+      merged.push({ ...f, sourceSide: 'front' });
+    } else if (b?.value) {
+      merged.push({ ...b, sourceSide: 'back' });
+    } else if (c?.value) {
+      merged.push({ ...c, sourceSide: 'both' });
+    } else if (count > 0) {
+      merged.push({ ...(c || f || b), sourceSide: null });
+    }
+  }
+
+  return applyQrCorroboration(merged, documentType, forensics);
+}
+
+function applyQrCorroboration(fields, documentType, forensics) {
+  const qr = forensics?.qr;
+  if (!qr?.decoded || !qr?.parsedFields || documentType !== 'Aadhaar Card') return fields;
+  const pf = qr.parsedFields;
+  const qrSide = qr.sourceSide || 'back';
+
+  return fields.map((f) => {
+    if (f.value) return f;
+    if (f.key === 'fullName' && pf.name) {
+      return buildField('fullName', f.label, { value: pf.name, confidence: 0.90, sourceSide: qrSide }, qrSide);
+    }
+    if (f.key === 'dateOfBirth' && (pf.dob || pf.yob)) {
+      return buildField('dateOfBirth', f.label, { value: pf.dob || pf.yob, confidence: 0.90, sourceSide: qrSide }, qrSide);
+    }
+    if (f.key === 'gender' && pf.gender) {
+      const g = /^m$/i.test(pf.gender) ? 'Male' : /^f$/i.test(pf.gender) ? 'Female' : pf.gender;
+      return buildField('gender', f.label, { value: g, confidence: 0.90, sourceSide: qrSide }, qrSide);
+    }
+    return f;
+  });
+}
+
+function buildExtractedFieldsSchema(fields) {
+  const out = {};
+  for (const f of fields) {
+    const snake = toSnakeKey(f.key);
+    out[snake] = {
+      value: f.value || null,
+      confidence: f.confidence ?? null,
+      source_side: f.sourceSide || null,
+      status: f.status
+    };
+  }
+  return out;
+}
+
+function extractDeterministicMetadata({
+  text,
+  frontText = '',
+  backText = '',
+  originalName = '',
+  rawOcrConfidence = null,
+  ocrLines = [],
+  visualFeatures = {},
+  forensics = {},
+  documentTypeHint = ''
+}) {
+  const cls = classifyDocumentUniversal({
+    text,
+    frontText,
+    backText,
+    originalName,
+    visualFeatures,
+    forensics,
+    documentTypeHint
+  });
+  const ocrConfidence = computeOcrExtractionConfidence(text, rawOcrConfidence);
+
+  const fields = mergeDualSideFields({
+    category: cls.category,
+    documentType: cls.documentType,
+    text,
+    ocrLines,
+    frontText,
+    backText,
+    forensics
+  });
+
+  const missingFieldKeys = fields.filter((f) => !f.value).map((f) => toSnakeKey(f.key));
+
+  return {
+    category: cls.category,
+    documentType: cls.documentType,
+    classificationConfidence: cls.classificationConfidencePct,
+    classificationConfidenceFloat: cls.classificationConfidence,
+    classificationStatus: cls.classificationStatus,
+    classificationReason: cls.reason,
+    topCandidates: cls.topCandidates,
     extractionConfidence: ocrConfidence,
     ocrQuality: ocrConfidence >= 80 ? 'Clear' : ocrConfidence >= 55 ? 'Moderate' : 'Low / Unclear',
+    document_category: cls.category,
+    document_type: cls.documentType,
+    classification_confidence: cls.classificationConfidence,
+    classification_status: cls.classificationStatus,
+    front_ocr_text: frontText || text || '',
+    back_ocr_text: backText || '',
+    extracted_fields: buildExtractedFieldsSchema(fields),
+    missing_fields: missingFieldKeys,
     fields,
     fieldsMap: buildFieldsMap(fields)
   };
@@ -1622,18 +1639,49 @@ async function extractWithGemini(text, originalName, rawOcrConfidence) {
  */
 export async function extractDocumentMetadata({
   extractedText,
+  frontText = '',
+  backText = '',
   ocrLines = [],
   originalName = '',
-  rawOcrConfidence = null
+  rawOcrConfidence = null,
+  visualFeatures = {},
+  forensics = {},
+  documentTypeHint = ''
 }) {
-  try {
-    const aiResult = await extractWithGemini(extractedText, originalName, rawOcrConfidence);
-    if (aiResult && aiResult.fields.length > 0) {
-      return aiResult;
+  const det = extractDeterministicMetadata({
+    text: extractedText,
+    frontText,
+    backText,
+    originalName,
+    rawOcrConfidence,
+    ocrLines,
+    visualFeatures,
+    forensics,
+    documentTypeHint
+  });
+
+  // Only invoke Gemini enrichment when text is usable AND deterministic extraction found sparse fields
+  const detectedCount = det.fields.filter((f) => f.value).length;
+  if ((process.env.GEMINI_API_KEY || '').trim() && detectedCount < 2) {
+    try {
+      const aiResult = await extractWithGemini(extractedText, originalName, rawOcrConfidence);
+      if (aiResult && aiResult.fields.length > detectedCount) {
+        return {
+          ...det,
+          ...aiResult,
+          document_category: aiResult.category,
+          document_type: aiResult.documentType,
+          classification_confidence: Number(((aiResult.classificationConfidence || 90) / 100).toFixed(2)),
+          classification_status: aiResult.category === 'Unknown' ? 'UNKNOWN DOCUMENT' : 'IDENTIFIED',
+          front_ocr_text: frontText || extractedText || '',
+          back_ocr_text: backText || '',
+          extracted_fields: buildExtractedFieldsSchema(aiResult.fields)
+        };
+      }
+    } catch (err) {
+      console.warn('[Gemini Metadata Fallback]:', err?.message || err);
     }
-  } catch (err) {
-    console.warn('[Gemini Metadata Fallback]:', err?.message || err);
   }
 
-  return extractDeterministicMetadata(extractedText, originalName, rawOcrConfidence, ocrLines);
+  return det;
 }

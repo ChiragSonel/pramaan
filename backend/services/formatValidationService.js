@@ -238,6 +238,30 @@ function getSpecForDocument(category, documentType) {
       supportsQr: true,
       supportsMrz: false
     },
+    '10th Marksheet': {
+      reference: 'Secondary Board (10th / SSC) Marks Statement Spec',
+      requiredFields: ['studentName', 'institutionName', 'rollNumber', 'marksGrades'],
+      optionalFields: ['courseDegree', 'registrationNumber', 'subjects', 'passingYear'],
+      headerKeywords: ['mark', 'statement', 'board', 'secondary', 'roll'],
+      supportsQr: true,
+      supportsMrz: false
+    },
+    '12th Marksheet': {
+      reference: 'Higher Secondary (12th / HSC) Marks Statement Spec',
+      requiredFields: ['studentName', 'institutionName', 'rollNumber', 'marksGrades'],
+      optionalFields: ['courseDegree', 'registrationNumber', 'subjects', 'passingYear'],
+      headerKeywords: ['mark', 'statement', 'board', 'senior secondary', 'higher secondary', 'roll'],
+      supportsQr: true,
+      supportsMrz: false
+    },
+    'University Marksheet': {
+      reference: 'University / College Academic Marks Statement Spec',
+      requiredFields: ['studentName', 'institutionName', 'rollNumber', 'marksGrades'],
+      optionalFields: ['courseDegree', 'registrationNumber', 'subjects', 'passingYear'],
+      headerKeywords: ['mark', 'statement', 'university', 'semester', 'roll'],
+      supportsQr: true,
+      supportsMrz: false
+    },
     'Mark Sheet': {
       reference: 'Academic Marks Statement Structure Reference',
       requiredFields: ['studentName', 'institutionName', 'rollNumber', 'marksGrades'],
@@ -252,6 +276,30 @@ function getSpecForDocument(category, documentType) {
       optionalFields: ['rollNumber', 'registrationNumber', 'marksGrades'],
       headerKeywords: ['degree', 'certificate', 'university', 'conferred', 'bachelor', 'master'],
       supportsQr: true,
+      supportsMrz: false
+    },
+    Diploma: {
+      reference: 'Technical Board / Polytechnic Diploma Certificate Spec',
+      requiredFields: ['studentName', 'institutionName', 'courseDegree'],
+      optionalFields: ['rollNumber', 'registrationNumber', 'passingYear'],
+      headerKeywords: ['diploma', 'institute', 'technical', 'board'],
+      supportsQr: true,
+      supportsMrz: false
+    },
+    'College ID': {
+      reference: 'Educational Institution Student ID Card Spec',
+      requiredFields: ['studentName', 'institutionName'],
+      optionalFields: ['rollNumber', 'registrationNumber', 'courseDegree'],
+      headerKeywords: ['college', 'university', 'institute', 'student', 'id'],
+      supportsQr: true,
+      supportsMrz: false
+    },
+    'Other Certificate': {
+      reference: 'Academic / School Leaving / Bonafide Certificate Spec',
+      requiredFields: ['studentName', 'institutionName'],
+      optionalFields: ['rollNumber', 'registrationNumber', 'passingYear'],
+      headerKeywords: ['certificate', 'school', 'college', 'principal', 'institution'],
+      supportsQr: false,
       supportsMrz: false
     },
     Transcript: {
@@ -284,6 +332,14 @@ function getSpecForDocument(category, documentType) {
       optionalFields: ['employeeId', 'designation', 'basicSalary', 'grossSalary'],
       headerKeywords: ['salary', 'pay', 'earnings', 'deductions'],
       supportsQr: false,
+      supportsMrz: false
+    },
+    'Tax Document': {
+      reference: 'Income Tax Department ITR / Form 16 / Challan Spec',
+      requiredFields: ['fullName', 'documentNumber'],
+      optionalFields: ['assessmentYear', 'totalIncome', 'taxAmount'],
+      headerKeywords: ['income tax', 'assessment year', 'form 16', 'itr', 'acknowledgement', 'pan'],
+      supportsQr: true,
       supportsMrz: false
     },
     'Invoice / Receipt': {
@@ -346,6 +402,30 @@ function getSpecForDocument(category, documentType) {
       supportsQr: false,
       supportsMrz: false
     },
+    'Legal Certificate': {
+      reference: 'Court / Sub-Registrar Legal Certificate Format',
+      requiredFields: ['documentTitle', 'documentDate'],
+      optionalFields: ['partiesInvolved', 'referenceNumber'],
+      headerKeywords: ['certificate', 'court', 'magistrate', 'registrar'],
+      supportsQr: false,
+      supportsMrz: false
+    },
+    Agreement: {
+      reference: 'Standard Agreement Document Format',
+      requiredFields: ['documentTitle', 'partiesInvolved', 'effectiveDate'],
+      optionalFields: ['referenceNumber', 'documentDate', 'expiryDate'],
+      headerKeywords: ['agreement', 'parties', 'between'],
+      supportsQr: false,
+      supportsMrz: false
+    },
+    Contract: {
+      reference: 'Standard Legal Contract Format',
+      requiredFields: ['documentTitle', 'partiesInvolved', 'effectiveDate'],
+      optionalFields: ['referenceNumber', 'documentDate', 'expiryDate'],
+      headerKeywords: ['contract', 'parties', 'between'],
+      supportsQr: false,
+      supportsMrz: false
+    },
     'Legal Contract / Agreement': {
       reference: 'Standard Agreement / Legal Contract Format',
       requiredFields: ['documentTitle', 'partiesInvolved', 'effectiveDate'],
@@ -394,6 +474,14 @@ function getSpecForDocument(category, documentType) {
       supportsQr: true,
       supportsMrz: false
     },
+    'Ration Card': {
+      reference: 'State Food & Civil Supplies NFSA Ration Card Spec',
+      requiredFields: ['fullName', 'documentNumber'],
+      optionalFields: ['cardType', 'issuingAuthority', 'address'],
+      headerKeywords: ['ration card', 'food', 'civil supplies', 'राशन कार्ड'],
+      supportsQr: true,
+      supportsMrz: false
+    },
     'Vehicle RC': {
       reference: 'MoRTH Form 23 / 23A Vehicle Registration Certificate Spec',
       requiredFields: ['fullName', 'documentNumber', 'issueDate'],
@@ -419,6 +507,30 @@ function getSpecForDocument(category, documentType) {
       headerKeywords: ['pollution under control', 'puc', 'emission'],
       idRegex: /^[A-Z]{2}[- ]?\d{1,2}[- ]?[A-Z]{1,3}[- ]?\d{4}$/,
       supportsQr: true,
+      supportsMrz: false
+    },
+    'Vehicle Fitness Certificate': {
+      reference: 'MoRTH Form 38 Vehicle Fitness Certificate Spec',
+      requiredFields: ['documentNumber', 'issueDate', 'expiryDate'],
+      optionalFields: ['fullName', 'issuingAuthority'],
+      headerKeywords: ['fitness', 'vehicle', 'rto'],
+      supportsQr: true,
+      supportsMrz: false
+    },
+    'Transport Permit': {
+      reference: 'State Transport Authority Vehicle Permit Spec',
+      requiredFields: ['documentNumber', 'issueDate', 'expiryDate'],
+      optionalFields: ['fullName', 'issuingAuthority'],
+      headerKeywords: ['permit', 'transport', 'vehicle', 'rto'],
+      supportsQr: true,
+      supportsMrz: false
+    },
+    'Other Vehicle Document': {
+      reference: 'RTO / Motor Vehicle Supporting Document Spec',
+      requiredFields: ['documentNumber'],
+      optionalFields: ['fullName', 'issuingAuthority', 'issueDate', 'expiryDate'],
+      headerKeywords: ['vehicle', 'rto', 'registration', 'chassis'],
+      supportsQr: false,
       supportsMrz: false
     },
     'Vehicle Permit / Fitness Certificate': {
@@ -505,6 +617,7 @@ export function runOfficialFormatValidation({
   if (category === 'Unknown' || documentType === 'Unknown Document' || !extractedText.trim()) {
     return {
       status: 'UNKNOWN DOCUMENT',
+      formatRiskLevel: 'high',
       confidenceScore: Math.max(15, Math.min(45, ocrConfidence || 20)),
       documentCategory: category,
       documentType,
@@ -518,7 +631,7 @@ export function runOfficialFormatValidation({
         qr: forensics.qr || { detected: false, decoded: false, format: 'NONE' },
         mrz: { applicable: false, present: false, valid: null }
       },
-      tamperingIndicators: forensics.tampering || { riskLevel: 'low', score: 0, signals: [] },
+      tamperingIndicators: forensics.tampering || { riskLevel: 'low', score: 95, signals: [] },
       summary: 'Document type could not be reliably identified for official format validation.',
       disclaimer: FORMAT_DISCLAIMER,
       validatedAt: new Date().toISOString()
@@ -665,7 +778,7 @@ export function runOfficialFormatValidation({
   }
 
   // 8. Visual Tampering Signals from OpenCV / PDF Metadata
-  const tampering = forensics.tampering || { riskLevel: 'low', score: 0, signals: [] };
+  const tampering = forensics.tampering || { riskLevel: 'low', score: 95, signals: [] };
   if (tampering.riskLevel === 'high') {
     score -= 32;
   } else if (tampering.riskLevel === 'medium') {
@@ -696,18 +809,19 @@ export function runOfficialFormatValidation({
     layoutIssues.length > 0 ||
     tampering.riskLevel === 'medium' ||
     lowConfFields.length > 0 ||
-    ocrConfidence < 65
+    ocrConfidence < 65 ||
+    metadataResult?.classificationStatus === 'MANUAL REVIEW REQUIRED'
   ) {
     status = 'MANUAL REVIEW REQUIRED';
   } else {
     status = 'FORMAT CONSISTENT';
   }
 
-  // Overall compliance & format risk level (distinct from raw visual pixel forensics)
+  // Overall compliance & format risk level: low score -> high risk, high score -> low risk
   const formatRiskLevel =
     status === 'SUSPICIOUS' || status === 'FORMAT MISMATCH' || missingFields.length >= 2 || score < 60
       ? 'high'
-      : status === 'INCOMPLETE' || status === 'MANUAL REVIEW REQUIRED' || tampering.riskLevel === 'medium' || missingFields.length >= 1
+      : status === 'INCOMPLETE' || status === 'MANUAL REVIEW REQUIRED' || tampering.riskLevel === 'medium' || missingFields.length >= 1 || score < 80
       ? 'medium'
       : 'low';
 

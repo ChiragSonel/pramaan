@@ -105,6 +105,9 @@ export function normalizeDocument(doc) {
     name: doc.originalName,
     type: doc.fileKind || 'PDF',
     docType: doc.docType || 'General Document',
+    docTypeHint: doc.docTypeHint || null,
+    hasBackSide: Boolean(doc.hasBackSide || doc.screening?.metadata?.hasBackSide),
+    backOriginalName: doc.backOriginalName || null,
     mimeType: doc.mimeType,
     size: doc.sizeFormatted || `${doc.size || 0} B`,
     rawStatus: doc.status,
@@ -115,11 +118,20 @@ export function normalizeDocument(doc) {
     confidenceScore: doc.screening?.confidenceScore ?? null,
     detectedCategory: doc.screening?.detectedCategory || 'General',
     detectedDocType: doc.screening?.detectedDocType || doc.docType || 'General Document',
+    classificationStatus:
+      doc.screening?.classificationStatus ||
+      doc.screening?.metadata?.classificationStatus ||
+      doc.screening?.metadata?.classification_status ||
+      null,
     extractionConfidence: doc.screening?.extractionConfidence ?? null,
+    frontOcrText: doc.screening?.frontOcrText || doc.screening?.metadata?.front_ocr_text || '',
+    backOcrText: doc.screening?.backOcrText || doc.screening?.metadata?.back_ocr_text || '',
+    extractedFields: doc.screening?.extractedFields || doc.screening?.metadata?.extracted_fields || null,
+    missingFields: doc.screening?.missingFields || doc.screening?.metadata?.missing_fields || [],
     extractedMetadata: doc.screening?.metadata || null,
     formatValidation: doc.screening?.formatValidation || null,
     mockDatabaseMatch: doc.screening?.mockDatabaseMatch || null,
-    pageCount: doc.screening?.metadata?.pageCount || 1,
+    pageCount: doc.screening?.metadata?.pageCount || (doc.hasBackSide ? 2 : 1),
     rawText: doc.screening?.extractedText || '',
     summary: doc.screening?.summary || '',
     findings,
@@ -154,13 +166,51 @@ export const api = {
     updateMe: (payload) => apiFetch('/api/users/me', { method: 'PATCH', body: JSON.stringify(payload) })
   },
   documents: {
-    uploadFiles: (files, docType = '') => {
+    uploadFiles: (files, docType = '', { combine = false, docTypeHint = '' } = {}) => {
       const formData = new FormData();
       for (const file of files) {
         formData.append('files', file);
       }
       if (docType) formData.append('docType', docType);
+      if (docTypeHint) formData.append('docTypeHint', docTypeHint);
+      if (combine) formData.append('combine', 'true');
       return apiFetch('/api/documents/upload', { method: 'POST', body: formData });
+    },
+    uploadTwoSided: ({ frontFile = null, backFile = null, docTypeHint = '', onProgress = null }) => {
+      const formData = new FormData();
+      if (frontFile) formData.append('front', frontFile);
+      if (backFile) formData.append('back', backFile);
+      if (docTypeHint) formData.append('docTypeHint', docTypeHint);
+
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', apiUrl('/api/documents/upload'));
+        xhr.withCredentials = true;
+        const token = getAuthToken();
+        if (token) {
+          xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+        }
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && typeof onProgress === 'function') {
+            onProgress(Math.round((ev.loaded / ev.total) * 100));
+          }
+        };
+        xhr.onload = () => {
+          let data = null;
+          try {
+            data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+          } catch {
+            data = null;
+          }
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve(data);
+          } else {
+            reject(new Error(data?.error?.message || `Upload failed (${xhr.status})`));
+          }
+        };
+        xhr.onerror = () => reject(new Error('Network error while uploading document'));
+        xhr.send(formData);
+      });
     },
     list: (params = {}) => {
       const clean = {};
@@ -189,7 +239,8 @@ export const api = {
       return {
         url: URL.createObjectURL(blob),
         page: Number(res.headers.get('X-Page-Number') || page || 1),
-        totalPages: Number(res.headers.get('X-Total-Pages') || 1)
+        totalPages: Number(res.headers.get('X-Total-Pages') || 1),
+        side: res.headers.get('X-Side') || null
       };
     },
     delete: (id) => apiFetch(`/api/documents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
@@ -201,8 +252,11 @@ export const api = {
   },
   screening: {
     getByDocumentId: (documentId) => apiFetch(`/api/screening/${encodeURIComponent(documentId)}`),
-    rescreen: (documentId) =>
-      apiFetch(`/api/screening/${encodeURIComponent(documentId)}/rescreen`, { method: 'POST' })
+    rescreen: (documentId, { documentTypeHint = '' } = {}) =>
+      apiFetch(`/api/screening/${encodeURIComponent(documentId)}/rescreen`, {
+        method: 'POST',
+        body: JSON.stringify(documentTypeHint ? { documentTypeHint } : {})
+      })
   },
   dashboard: {
     getStats: () => apiFetch('/api/dashboard/stats'),

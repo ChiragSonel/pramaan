@@ -10,7 +10,7 @@ import { UPLOADS_ROOT } from '../middleware/upload.js';
 import { writeAuditLog } from '../services/auditService.js';
 import { createNotification } from '../services/notificationService.js';
 import { enqueueScreening } from '../services/screeningService.js';
-import { renderPdfPagePreview } from '../services/ocrService.js';
+import { renderPdfPagePreview, mergeFilesIntoPdf } from '../services/ocrService.js';
 
 function getDocumentWithDetails(docId) {
   const docRow = db
@@ -38,19 +38,30 @@ function getDocumentWithDetails(docId) {
 }
 
 export async function uploadDocuments(req, res, next) {
-  const uploadedFiles = req.files && req.files.length > 0 ? req.files : req.file ? [req.file] : [];
-  if (uploadedFiles.length === 0) {
+  const frontFile = req.files?.front?.[0] || null;
+  const backFile = req.files?.back?.[0] || null;
+  const genericFiles = Array.isArray(req.files?.files)
+    ? req.files.files
+    : Array.isArray(req.files)
+    ? req.files
+    : req.file
+    ? [req.file]
+    : [];
+
+  const allIncoming = [frontFile, backFile, ...genericFiles].filter(Boolean);
+  if (allIncoming.length === 0) {
     return next(new AppError('Please attach at least one PDF, JPG, or PNG file', 400, 'NO_FILES'));
   }
 
+  let mergedFilePathToCleanup = null;
   try {
     const createdDocs = [];
-    const docTypeOverride = typeof req.body?.docType === 'string' ? req.body.docType.trim() : '';
+    const docTypeHint = String(req.body?.docTypeHint || req.body?.docType || '').trim();
+    const combineRequested = String(req.body?.combine || '').toLowerCase() === 'true';
 
-    for (const file of uploadedFiles) {
+    const verifyOne = async (file) => {
       const signature = await detectFileSignature(file.path);
       if (!signature) {
-        // Delete unverified file from disk immediately
         await fs.unlink(file.path).catch(() => {});
         throw new AppError(
           `File "${file.originalname}" failed magic-byte signature verification. Only genuine PDF, JPG, and PNG files are accepted.`,
@@ -58,22 +69,41 @@ export async function uploadDocuments(req, res, next) {
           'INVALID_FILE_SIGNATURE'
         );
       }
+      return { file, signature };
+    };
 
+    const insertSingleDocument = ({
+      originalName,
+      storedName,
+      mimeType,
+      size,
+      docType,
+      hint = '',
+      back = null,
+      auditExtra = {}
+    }) => {
       const docId = `doc-${crypto.randomUUID()}`;
-      const docType = docTypeOverride || inferDocType(file.originalname);
       const uploadedAt = new Date().toISOString();
 
       db.prepare(`
-        INSERT INTO documents (id, owner_id, original_name, stored_name, mime_type, size, doc_type, status, uploaded_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'processing', ?)
+        INSERT INTO documents (
+          id, owner_id, original_name, stored_name, mime_type, size, doc_type, doc_type_hint,
+          back_stored_name, back_original_name, back_mime_type, back_size, status, uploaded_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'processing', ?)
       `).run(
         docId,
         req.user.id,
-        file.originalname,
-        file.filename,
-        signature.mimeType,
-        file.size,
+        originalName,
+        storedName,
+        mimeType,
+        size,
         docType,
+        hint || null,
+        back?.storedName || null,
+        back?.originalName || null,
+        back?.mimeType || null,
+        back?.size || null,
         uploadedAt
       );
 
@@ -83,15 +113,165 @@ export async function uploadDocuments(req, res, next) {
         targetType: 'document',
         targetId: docId,
         metadata: {
-          originalName: file.originalname,
-          mimeType: signature.mimeType,
-          size: file.size,
-          docType
+          originalName,
+          mimeType,
+          size,
+          docType,
+          docTypeHint: hint || null,
+          hasBackSide: Boolean(back),
+          ...auditExtra
         }
       });
 
       enqueueScreening(docId, req.user.id);
       createdDocs.push(getDocumentWithDetails(docId));
+    };
+
+    // Case 1: Dedicated Front / Back upload fields (1 or 2 sides -> 1 screening)
+    if (frontFile || backFile) {
+      const verifiedFront = frontFile ? await verifyOne(frontFile) : null;
+      const verifiedBack = backFile ? await verifyOne(backFile) : null;
+      const primary = verifiedFront || verifiedBack;
+      const secondary = verifiedFront && verifiedBack ? verifiedBack : null;
+
+      const namesForInference = [primary.file.originalname, secondary?.file?.originalname].filter(Boolean);
+      const inferredType = docTypeHint || inferDocType(namesForInference.join(' '));
+
+      // Keep both original images independently when both are images; if PDF + image/PDF, merge safely
+      const bothAreImages =
+        primary.signature.mimeType !== 'application/pdf' &&
+        (!secondary || secondary.signature.mimeType !== 'application/pdf');
+
+      if (secondary && !bothAreImages) {
+        const mergedStoredName = `${crypto.randomUUID()}.pdf`;
+        const mergedPath = path.join(UPLOADS_ROOT, mergedStoredName);
+        mergedFilePathToCleanup = mergedPath;
+        await mergeFilesIntoPdf([primary.file.path, secondary.file.path], mergedPath);
+        await fs.unlink(primary.file.path).catch(() => {});
+        await fs.unlink(secondary.file.path).catch(() => {});
+        const mergedStat = await fs.stat(mergedPath);
+        const s1 = path.parse(primary.file.originalname).name.trim().slice(0, 40) || 'Front';
+        const s2 = path.parse(secondary.file.originalname).name.trim().slice(0, 40) || 'Back';
+        insertSingleDocument({
+          originalName: `${s1} + ${s2}.pdf`,
+          storedName: mergedStoredName,
+          mimeType: 'application/pdf',
+          size: mergedStat.size,
+          docType: inferredType,
+          hint: docTypeHint,
+          auditExtra: { combinedFrom: namesForInference }
+        });
+        mergedFilePathToCleanup = null;
+      } else {
+        const displayName = secondary
+          ? `${path.parse(primary.file.originalname).name.trim().slice(0, 40)} + ${path.parse(secondary.file.originalname).name.trim().slice(0, 40)} (Front & Back)`
+          : primary.file.originalname;
+        insertSingleDocument({
+          originalName: displayName,
+          storedName: primary.file.filename,
+          mimeType: primary.signature.mimeType,
+          size: primary.file.size,
+          docType: inferredType,
+          hint: docTypeHint,
+          back: secondary
+            ? {
+                storedName: secondary.file.filename,
+                originalName: secondary.file.originalname,
+                mimeType: secondary.signature.mimeType,
+                size: secondary.file.size
+              }
+            : null
+        });
+      }
+
+      return res.status(201).json({
+        document: createdDocs[0],
+        documents: createdDocs
+      });
+    }
+
+    // Case 2: Generic files array upload (multi-file or combined 2-image front+back drop)
+    const verifiedFiles = [];
+    for (const file of genericFiles) {
+      verifiedFiles.push(await verifyOne(file));
+    }
+
+    if (
+      combineRequested &&
+      verifiedFiles.length === 2 &&
+      verifiedFiles.every((v) => v.signature.mimeType !== 'application/pdf')
+    ) {
+      const [frontV, backV] = verifiedFiles;
+      const namesForInference = [frontV.file.originalname, backV.file.originalname];
+      const displayName = `${path.parse(frontV.file.originalname).name.trim().slice(0, 40)} + ${path.parse(backV.file.originalname).name.trim().slice(0, 40)} (Front & Back)`;
+      insertSingleDocument({
+        originalName: displayName,
+        storedName: frontV.file.filename,
+        mimeType: frontV.signature.mimeType,
+        size: frontV.file.size,
+        docType: docTypeHint || inferDocType(namesForInference.join(' ')),
+        hint: docTypeHint,
+        back: {
+          storedName: backV.file.filename,
+          originalName: backV.file.originalname,
+          mimeType: backV.signature.mimeType,
+          size: backV.file.size
+        }
+      });
+
+      return res.status(201).json({
+        document: createdDocs[0],
+        documents: createdDocs
+      });
+    }
+
+    if (combineRequested && verifiedFiles.length >= 2) {
+      const mergedStoredName = `${crypto.randomUUID()}.pdf`;
+      const mergedPath = path.join(UPLOADS_ROOT, mergedStoredName);
+      mergedFilePathToCleanup = mergedPath;
+
+      await mergeFilesIntoPdf(
+        verifiedFiles.map((v) => v.file.path),
+        mergedPath
+      );
+
+      for (const v of verifiedFiles) {
+        await fs.unlink(v.file.path).catch(() => {});
+      }
+
+      const mergedStat = await fs.stat(mergedPath);
+      const stems = verifiedFiles.map((v) => path.parse(v.file.originalname).name.trim()).filter(Boolean);
+      const firstStem = (stems[0] || 'Combined_Document').slice(0, 40);
+      const secondStem = (stems[1] || 'Page2').slice(0, 40);
+      const extraSuffix = stems.length > 2 ? ` (+${stems.length - 2} more)` : '';
+      const combinedName = `${firstStem} + ${secondStem}${extraSuffix}.pdf`;
+
+      insertSingleDocument({
+        originalName: combinedName,
+        storedName: mergedStoredName,
+        mimeType: 'application/pdf',
+        size: mergedStat.size,
+        docType: docTypeHint || inferDocType(verifiedFiles.map((v) => v.file.originalname).join(' ')),
+        hint: docTypeHint,
+        auditExtra: { combinedFrom: verifiedFiles.map((v) => v.file.originalname) }
+      });
+      mergedFilePathToCleanup = null;
+
+      return res.status(201).json({
+        document: createdDocs[0],
+        documents: createdDocs
+      });
+    }
+
+    for (const { file, signature } of verifiedFiles) {
+      insertSingleDocument({
+        originalName: file.originalname,
+        storedName: file.filename,
+        mimeType: signature.mimeType,
+        size: file.size,
+        docType: docTypeHint || inferDocType(file.originalname),
+        hint: docTypeHint
+      });
     }
 
     return res.status(201).json({
@@ -100,8 +280,11 @@ export async function uploadDocuments(req, res, next) {
     });
   } catch (err) {
     // Cleanup any leftover files on error
-    for (const file of uploadedFiles) {
+    for (const file of allIncoming) {
       await fs.unlink(file.path).catch(() => {});
+    }
+    if (mergedFilePathToCleanup) {
+      await fs.unlink(mergedFilePathToCleanup).catch(() => {});
     }
     return next(err);
   }
@@ -236,7 +419,11 @@ export async function downloadDocument(req, res, next) {
       throw new AppError('You do not have permission to download this document', 403, 'FORBIDDEN');
     }
 
-    const filePath = path.join(UPLOADS_ROOT, docRow.stored_name);
+    const useBack = String(req.query.side || '').toLowerCase() === 'back' && Boolean(docRow.back_stored_name);
+    const targetStored = useBack ? docRow.back_stored_name : docRow.stored_name;
+    const targetOriginal = useBack ? docRow.back_original_name || `back_${docRow.original_name}` : docRow.original_name;
+
+    const filePath = path.join(UPLOADS_ROOT, targetStored);
     await fs.access(filePath).catch(() => {
       throw new AppError('Stored file not found on disk', 404, 'FILE_MISSING');
     });
@@ -246,10 +433,10 @@ export async function downloadDocument(req, res, next) {
       action: 'DOWNLOAD',
       targetType: 'document',
       targetId: docRow.id,
-      metadata: { originalName: docRow.original_name }
+      metadata: { originalName: targetOriginal, side: useBack ? 'back' : 'front' }
     });
 
-    res.download(filePath, docRow.original_name);
+    res.download(filePath, targetOriginal);
   } catch (err) {
     next(err);
   }
@@ -288,6 +475,25 @@ export async function previewDocumentPage(req, res, next) {
       throw new AppError('You do not have permission to view this document', 403, 'FORBIDDEN');
     }
 
+    const requestedSide = String(req.query.side || '').toLowerCase();
+    const requestedPage = Math.max(1, Number(req.query.page || 1) || 1);
+
+    if (docRow.back_stored_name) {
+      const showBack = requestedSide === 'back' || (requestedSide !== 'front' && requestedPage >= 2);
+      const targetStored = showBack ? docRow.back_stored_name : docRow.stored_name;
+      const targetMime = showBack ? docRow.back_mime_type || 'image/jpeg' : docRow.mime_type || 'image/jpeg';
+      const targetPath = path.join(UPLOADS_ROOT, targetStored);
+      await fs.access(targetPath).catch(() => {
+        throw new AppError('Stored side file not found on disk', 404, 'FILE_MISSING');
+      });
+      res.setHeader('Content-Type', targetMime);
+      res.setHeader('Content-Disposition', 'inline');
+      res.setHeader('X-Page-Number', showBack ? '2' : '1');
+      res.setHeader('X-Total-Pages', '2');
+      res.setHeader('X-Side', showBack ? 'back' : 'front');
+      return res.sendFile(targetPath);
+    }
+
     const filePath = path.join(UPLOADS_ROOT, docRow.stored_name);
     await fs.access(filePath).catch(() => {
       throw new AppError('Stored file not found on disk', 404, 'FILE_MISSING');
@@ -302,7 +508,6 @@ export async function previewDocumentPage(req, res, next) {
     }
 
     if (docRow.mime_type === 'application/pdf') {
-      const requestedPage = Math.max(1, Number(req.query.page || 1) || 1);
       const rendered = await renderPdfPagePreview(filePath, requestedPage);
       res.setHeader('Content-Type', 'image/png');
       res.setHeader('Content-Disposition', 'inline');
@@ -329,6 +534,9 @@ export async function deleteDocument(req, res, next) {
 
     const filePath = path.join(UPLOADS_ROOT, docRow.stored_name);
     await fs.unlink(filePath).catch(() => {});
+    if (docRow.back_stored_name) {
+      await fs.unlink(path.join(UPLOADS_ROOT, docRow.back_stored_name)).catch(() => {});
+    }
 
     db.prepare('DELETE FROM documents WHERE id = ?').run(docRow.id);
 

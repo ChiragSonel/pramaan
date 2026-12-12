@@ -244,4 +244,23 @@ export function initSchema() {
   if (!scrColNames.has('mock_match_json')) {
     db.exec(`ALTER TABLE screening_results ADD COLUMN mock_match_json TEXT NOT NULL DEFAULT '{}';`);
   }
+
+  // Safe migrations for two-sided (front + back) documents and optional user type hint
+  const docCols = db.prepare(`PRAGMA table_info(documents)`).all();
+  const docColNames = new Set(docCols.map((c) => c.name));
+  if (!docColNames.has('back_stored_name')) {
+    db.exec(`ALTER TABLE documents ADD COLUMN back_stored_name TEXT;`);
+  }
+  if (!docColNames.has('back_original_name')) {
+    db.exec(`ALTER TABLE documents ADD COLUMN back_original_name TEXT;`);
+  }
+  if (!docColNames.has('back_mime_type')) {
+    db.exec(`ALTER TABLE documents ADD COLUMN back_mime_type TEXT;`);
+  }
+  if (!docColNames.has('back_size')) {
+    db.exec(`ALTER TABLE documents ADD COLUMN back_size INTEGER;`);
+  }
+  if (!docColNames.has('doc_type_hint')) {
+    db.exec(`ALTER TABLE documents ADD COLUMN doc_type_hint TEXT;`);
+  }
 }

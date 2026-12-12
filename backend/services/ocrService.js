@@ -14,11 +14,27 @@ const BACKEND_ROOT = path.join(__dirname, '..');
 const OCR_SCRIPT = path.join(BACKEND_ROOT, 'ocr', 'ocr_pipeline.py');
 
 function resolvePythonExecutable() {
+  if (process.env.PYTHON_PATH && existsSync(process.env.PYTHON_PATH)) {
+    return process.env.PYTHON_PATH;
+  }
   const winVenv = path.join(BACKEND_ROOT, '.venv', 'Scripts', 'python.exe');
   if (existsSync(winVenv)) return winVenv;
   const posixVenv = path.join(BACKEND_ROOT, '.venv', 'bin', 'python');
   if (existsSync(posixVenv)) return posixVenv;
-  return process.platform === 'win32' ? 'python' : 'python3';
+
+  if (process.platform === 'win32') {
+    // Skip the Microsoft Store App Execution Alias stub which fails with exit code 9009
+    const pathEntries = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+    for (const dir of pathEntries) {
+      if (dir.toLowerCase().includes('windowsapps')) continue;
+      const candidate = path.join(dir, 'python.exe');
+      if (existsSync(candidate)) return candidate;
+    }
+    const localPython = path.join(process.env.LOCALAPPDATA || '', 'Python', 'bin', 'python.exe');
+    if (existsSync(localPython)) return localPython;
+    return 'python';
+  }
+  return 'python3';
 }
 
 function runPythonWorker(args, timeoutMs = 90000) {
@@ -26,7 +42,13 @@ function runPythonWorker(args, timeoutMs = 90000) {
     const pyExe = resolvePythonExecutable();
     const proc = spawn(pyExe, [OCR_SCRIPT, ...args], {
       cwd: BACKEND_ROOT,
-      windowsHide: true
+      windowsHide: true,
+      env: {
+        ...process.env,
+        OPENBLAS_NUM_THREADS: '1',
+        OMP_NUM_THREADS: '1',
+        MKL_NUM_THREADS: '1'
+      }
     });
 
     let stdout = '';
@@ -318,10 +340,11 @@ function mergeBilingualResults(primary, secondary) {
  */
 export async function runEnhancedOcr(filePath, mimeType, options = {}) {
   const { skipPreprocess = false, enableSecondary = true } = options;
+  const resolvedFilePath = path.resolve(filePath);
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pramaan-ocr-'));
 
   try {
-    const pyArgs = ['--mode', 'ocr', '--input', filePath, '--temp-dir', tempDir];
+    const pyArgs = ['--mode', 'ocr', '--input', resolvedFilePath, '--temp-dir', tempDir];
     if (skipPreprocess) pyArgs.push('--skip-preproc');
 
     let primaryResult = null;
@@ -332,7 +355,7 @@ export async function runEnhancedOcr(filePath, mimeType, options = {}) {
     }
 
     if (primaryResult && primaryResult.ok) {
-      const hasWeakLine = (primaryResult.boxes || []).some((b) => Number(b.confidence) < 0.76);
+      const hasWeakLine = (primaryResult.boxes || []).some((b) => Number(b.confidence) < 0.78);
       const wordCount = (primaryResult.text || '').split(/\s+/).filter(Boolean).length;
       const needsSecondary =
         enableSecondary &&
@@ -341,11 +364,12 @@ export async function runEnhancedOcr(filePath, mimeType, options = {}) {
         (Boolean(primaryResult.hasUndecodedRegions) ||
           Number(primaryResult.avgConfidence || 0) < 0.90 ||
           hasWeakLine ||
-          wordCount < 12 ||
+          wordCount < 15 ||
           (primaryResult.quality &&
             (primaryResult.quality.isBlurry ||
               primaryResult.quality.hasShadows ||
-              primaryResult.quality.isLowLight)));
+              primaryResult.quality.isLowLight ||
+              primaryResult.quality.isOverexposed)));
 
       let finalResult = {
         engine: primaryResult.engine || (primaryResult.isPdf ? 'pymupdf_rapidocr' : 'paddleocr_rapidocr'),
@@ -356,6 +380,7 @@ export async function runEnhancedOcr(filePath, mimeType, options = {}) {
         boxes: primaryResult.boxes || [],
         pageCount: primaryResult.pageCount || 1,
         quality: primaryResult.quality || null,
+        visualFeatures: primaryResult.visualFeatures || null,
         forensics: primaryResult.forensics || null,
         attempts: primaryResult.attempts || primaryResult.pages || []
       };
@@ -427,6 +452,7 @@ export async function runEnhancedOcr(filePath, mimeType, options = {}) {
         lines: finalResult.lines || [],
         boxes: finalResult.boxes || [],
         quality: finalResult.quality || null,
+        visualFeatures: finalResult.visualFeatures || null,
         forensics: finalResult.forensics || null,
         attempts: finalResult.attempts || []
       };
@@ -497,13 +523,14 @@ export async function runEnhancedOcr(filePath, mimeType, options = {}) {
  * Renders a single PDF page to a lossless PNG buffer for multi-page preview in Screening Results.
  */
 export async function renderPdfPagePreview(pdfPath, pageNum = 1) {
+  const resolvedPdfPath = path.resolve(pdfPath);
   const tempOut = path.join(os.tmpdir(), `pramaan-pdf-prev-${crypto.randomUUID()}.png`);
   try {
     const meta = await runPythonWorker([
       '--mode',
       'pdf_page',
       '--input',
-      pdfPath,
+      resolvedPdfPath,
       '--page',
       String(Math.max(1, Number(pageNum) || 1)),
       '--output',
@@ -520,4 +547,128 @@ export async function renderPdfPagePreview(pdfPath, pageNum = 1) {
   } finally {
     await fs.unlink(tempOut).catch(() => {});
   }
+}
+
+/**
+ * Combines multiple uploaded images/PDFs (e.g. front + back photos) into one multi-page PDF.
+ */
+export async function mergeFilesIntoPdf(inputPaths, outputPath) {
+  const resolvedInputs = (inputPaths || []).map((p) => path.resolve(p));
+  const resolvedOut = path.resolve(outputPath);
+  return runPythonWorker(['--mode', 'merge_pdf', '--output', resolvedOut, '--inputs', ...resolvedInputs]);
+}
+
+function tagSideItems(items = [], side = 'front', pageOffset = 0) {
+  return (items || []).map((item) => ({
+    ...item,
+    side,
+    page: (Number(item.page) || 1) + pageOffset
+  }));
+}
+
+function mergeForensics(frontForensics, backForensics) {
+  const fQr = frontForensics?.qr || { detected: false, decoded: false, format: 'NONE', parsedFields: {} };
+  const bQr = backForensics?.qr || { detected: false, decoded: false, format: 'NONE', parsedFields: {} };
+  const mergedQr = bQr.decoded
+    ? { ...bQr, sourceSide: 'back' }
+    : fQr.decoded
+    ? { ...fQr, sourceSide: 'front' }
+    : bQr.detected
+    ? { ...bQr, sourceSide: 'back' }
+    : fQr.detected
+    ? { ...fQr, sourceSide: 'front' }
+    : fQr;
+
+  const fTamp = frontForensics?.tampering || { riskLevel: 'low', score: 95, signals: [] };
+  const bTamp = backForensics?.tampering || { riskLevel: 'low', score: 95, signals: [] };
+  const minScore = backForensics ? Math.min(Number(fTamp.score ?? 95), Number(bTamp.score ?? 95)) : Number(fTamp.score ?? 95);
+  const riskLevel = minScore <= 55 ? 'high' : minScore <= 78 ? 'medium' : 'low';
+  const signals = Array.from(new Set([...(fTamp.signals || []), ...(bTamp.signals || [])]));
+
+  return {
+    qr: mergedQr,
+    tampering: { riskLevel, score: minScore, signals },
+    pdfMetadata: frontForensics?.pdfMetadata || backForensics?.pdfMetadata || null
+  };
+}
+
+/**
+ * Processes Front (and optional Back) files independently via runEnhancedOcr,
+ * preserving side-level text, lines, visual features, and forensics for combined classification.
+ */
+export async function runDualSideOcr({
+  frontPath,
+  frontMimeType,
+  backPath = null,
+  backMimeType = null,
+  options = {}
+}) {
+  const frontOcr = await runEnhancedOcr(frontPath, frontMimeType, options);
+  const frontLines = tagSideItems(frontOcr.lines, 'front', 0);
+  const frontBoxes = tagSideItems(frontOcr.boxes, 'front', 0);
+
+  if (!backPath) {
+    return {
+      ...frontOcr,
+      lines: frontLines,
+      boxes: frontBoxes,
+      frontOcrText: frontOcr.text || '',
+      backOcrText: '',
+      frontLines,
+      backLines: [],
+      visualFeatures: {
+        front: frontOcr.visualFeatures || null,
+        back: null
+      }
+    };
+  }
+
+  const backOcr = await runEnhancedOcr(backPath, backMimeType, options);
+  const frontPages = Math.max(1, Number(frontOcr.pageCount || 1));
+  const backLines = tagSideItems(backOcr.lines, 'back', frontPages);
+  const backBoxes = tagSideItems(backOcr.boxes, 'back', frontPages);
+
+  const fLen = Math.max(1, (frontOcr.text || '').length);
+  const bLen = Math.max(1, (backOcr.text || '').length);
+  const hasFrontText = Boolean((frontOcr.text || '').trim());
+  const hasBackText = Boolean((backOcr.text || '').trim());
+  const combinedConf = Math.round(
+    ((hasFrontText ? frontOcr.ocrConfidence * fLen : 0) + (hasBackText ? backOcr.ocrConfidence * bLen : 0)) /
+      Math.max(1, (hasFrontText ? fLen : 0) + (hasBackText ? bLen : 0))
+  );
+
+  const combinedText = [frontOcr.text, backOcr.text].filter((t) => String(t || '').trim()).join('\n');
+
+  return {
+    text: combinedText,
+    frontOcrText: frontOcr.text || '',
+    backOcrText: backOcr.text || '',
+    ocrConfidence: Math.max(10, Math.min(99, combinedConf || frontOcr.ocrConfidence || 15)),
+    pageCount: frontPages + Math.max(1, Number(backOcr.pageCount || 1)),
+    engineUsed:
+      frontOcr.engineUsed === backOcr.engineUsed
+        ? frontOcr.engineUsed
+        : `${frontOcr.engineUsed}+${backOcr.engineUsed}`,
+    variantUsed: [frontOcr.variantUsed, backOcr.variantUsed].filter(Boolean).join(' | ') || null,
+    lines: [...frontLines, ...backLines],
+    boxes: [...frontBoxes, ...backBoxes],
+    frontLines,
+    backLines,
+    quality: {
+      front: frontOcr.quality || null,
+      back: backOcr.quality || null,
+      isBlurry: Boolean(frontOcr.quality?.isBlurry || backOcr.quality?.isBlurry),
+      isLowLight: Boolean(frontOcr.quality?.isLowLight || backOcr.quality?.isLowLight),
+      hasShadows: Boolean(frontOcr.quality?.hasShadows || backOcr.quality?.hasShadows)
+    },
+    visualFeatures: {
+      front: frontOcr.visualFeatures || null,
+      back: backOcr.visualFeatures || null
+    },
+    forensics: mergeForensics(frontOcr.forensics, backOcr.forensics),
+    attempts: [
+      ...(frontOcr.attempts || []).map((a) => ({ ...a, side: 'front' })),
+      ...(backOcr.attempts || []).map((a) => ({ ...a, side: 'back' }))
+    ]
+  };
 }

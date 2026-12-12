@@ -45,7 +45,11 @@ router.use(authenticate);
 router.post(
   '/upload',
   uploadLimiter,
-  uploadMiddleware.array('files', 5),
+  uploadMiddleware.fields([
+    { name: 'front', maxCount: 1 },
+    { name: 'back', maxCount: 1 },
+    { name: 'files', maxCount: 5 }
+  ]),
   uploadDocuments
 );
 

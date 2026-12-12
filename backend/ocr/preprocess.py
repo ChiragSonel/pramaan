@@ -31,10 +31,12 @@ def assess_image_quality(img):
         "illuminationSpread": round(illumination_spread, 1),
         "isBlurry": laplacian_var < 95.0,
         "isLowLight": mean_brightness < 95.0,
+        "isOverexposed": mean_brightness > 210.0 and contrast_std < 38.0,
         "hasShadows": illumination_spread > 40.0 and mean_brightness < 230.0,
         "isLowContrast": contrast_std < 28.0,
         "isDull": mean_brightness < 185.0 or contrast_std < 28.0 or laplacian_var < 95.0,
         "isLowRes": min(w, h) < 950,
+        "aspectRatio": round(float(w) / max(1.0, float(h)), 3),
     }
 
 
@@ -56,26 +58,43 @@ def detect_and_warp_document(img):
     if img_area <= 0:
         return img, False
 
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
-    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-    edges = cv2.Canny(blurred, 45, 140)
+    # Downscale for stable edge/contour extraction while warping full-resolution source
+    det_scale = min(1.0, 900.0 / max(1, max(h, w)))
+    small = cv2.resize(img, (max(1, int(w * det_scale)), max(1, int(h * det_scale))), interpolation=cv2.INTER_AREA) if det_scale < 0.99 else img
+    sh, sw = small.shape[:2]
+    small_area = float(sh * sw)
+
+    gray_s = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
+    if small.ndim == 3:
+        hsv_s = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        sat_s = hsv_s[:, :, 1]
+    else:
+        sat_s = gray_s
+
+    blurred = cv2.GaussianBlur(gray_s, (5, 5), 0)
+    edges_gray = cv2.Canny(blurred, 35, 125)
+    edges_sat = cv2.Canny(cv2.GaussianBlur(sat_s, (5, 5), 0), 30, 110)
+    edges = cv2.bitwise_or(edges_gray, edges_sat)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    edges = cv2.dilate(edges, kernel, iterations=2)
+    edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
+    edges = cv2.dilate(edges, kernel, iterations=1)
 
     contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return img, False
 
-    contours = sorted(contours, key=cv2.contourArea, reverse=True)[:5]
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    contours = sorted(contours, key=cv2.contourArea, reverse=True)[:6]
     for cnt in contours:
         area = cv2.contourArea(cnt)
-        ratio = area / img_area
-        if ratio < 0.22 or ratio > 0.94:
+        ratio = area / small_area
+        if ratio < 0.22 or ratio > 0.95:
             continue
         peri = cv2.arcLength(cnt, True)
         approx = cv2.approxPolyDP(cnt, 0.025 * peri, True)
         if len(approx) == 4 and cv2.isContourConvex(approx):
-            rect = _order_quad_points(approx.reshape(4, 2).astype("float32"))
+            pts_full = (approx.reshape(4, 2).astype("float32") / max(1e-6, det_scale))
+            rect = _order_quad_points(pts_full)
             (tl, tr, br, bl) = rect
             width_a = np.linalg.norm(br - bl)
             width_b = np.linalg.norm(tr - tl)
@@ -87,13 +106,13 @@ def detect_and_warp_document(img):
             if max_w < 200 or max_h < 200:
                 continue
 
-            # Verify region outside contour actually differs from white paper interior (avoid cropping inner tables)
+            # Reject accidental inner table/box crops only when outer region is pure white paper margin
             mask = np.zeros((h, w), dtype=np.uint8)
-            cv2.fillPoly(mask, [approx.reshape(-1, 2)], 255)
+            cv2.fillPoly(mask, [pts_full.astype(np.int32)], 255)
             outer_mask = cv2.bitwise_not(mask)
             inner_mean = float(cv2.mean(gray, mask=mask)[0])
             outer_mean = float(cv2.mean(gray, mask=outer_mask)[0])
-            if outer_mean >= 200.0 and abs(inner_mean - outer_mean) < 35.0:
+            if outer_mean >= 230.0 and abs(inner_mean - outer_mean) < 12.0:
                 continue
 
             dst = np.array(
@@ -113,7 +132,7 @@ def estimate_skew_angle(img):
     # Normalize local illumination before Otsu thresholding
     bg = cv2.medianBlur(gray, 25)
     diff = 255 - cv2.absdiff(gray, bg) if np.mean(gray) > 127 else gray
-    inv = cv2.bitwise_not(gray)
+    inv = cv2.bitwise_not(diff)
     blur = cv2.GaussianBlur(inv, (3, 3), 0)
     _, thresh = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
@@ -183,7 +202,7 @@ def rotate_image_bound(img, angle_deg):
     )
 
 
-def upscale_for_small_text(img, min_short_edge=1300, max_long_edge=3200):
+def upscale_for_small_text(img, min_short_edge=1200, max_long_edge=2200):
     """Upscales low-resolution or small-print images cleanly while bounding memory."""
     h, w = img.shape[:2]
     short_edge = min(h, w)
@@ -209,7 +228,7 @@ def enhance_shadow_and_contrast(img):
 
     # Large closing kernel avoids washing out stamped/medium-sized digits into background estimate
     h, w = l_chan.shape
-    ksize = max(35, (min(h, w) // 12) | 1)
+    ksize = max(41, (min(h, w) // 6) | 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
     bg_est = cv2.morphologyEx(l_chan, cv2.MORPH_CLOSE, kernel)
     bg_est = cv2.GaussianBlur(bg_est, (ksize, ksize), 0)
@@ -291,6 +310,26 @@ def adaptive_binarize(img):
     return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
 
 
+def enhance_glare_and_overexposed(img):
+    """Recovers washed-out or bright/glare-heavy text via adaptive gamma darkening + CLAHE."""
+    bgr = img if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    l_chan, a_chan, b_chan = cv2.split(lab)
+
+    p5, p95 = np.percentile(l_chan, (5, 95))
+    span = max(18.0, float(p95 - p5))
+    stretched = np.clip((l_chan.astype(np.float32) - p5) * (255.0 / span), 0, 255).astype(np.uint8)
+
+    lut = np.array([((i / 255.0) ** 1.38) * 255.0 for i in range(256)], dtype=np.uint8)
+    darkened = cv2.LUT(stretched, lut)
+
+    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+    l_enh = clahe.apply(darkened)
+    merged = cv2.cvtColor(cv2.merge([l_enh, a_chan, b_chan]), cv2.COLOR_LAB2BGR)
+    gaussian = cv2.GaussianBlur(merged, (0, 0), 1.0)
+    return cv2.addWeighted(merged, 1.3, gaussian, -0.3, 0)
+
+
 def build_preprocessed_variants(img):
     """
     Runs geometric correction (perspective + deskew + upscaling) and generates
@@ -304,6 +343,7 @@ def build_preprocessed_variants(img):
 
     shadow_contrast = enhance_shadow_and_contrast(upscaled)
     dull_enhanced = enhance_dull_and_low_quality(upscaled)
+    glare_corrected = enhance_glare_and_overexposed(upscaled)
     binary = adaptive_binarize(upscaled)
 
     return {
@@ -318,6 +358,7 @@ def build_preprocessed_variants(img):
             "deskewed_upscaled": upscaled,
             "shadow_contrast": shadow_contrast,
             "dull_enhanced": dull_enhanced,
+            "glare_corrected": glare_corrected,
             "adaptive_binarized": binary,
         },
     }

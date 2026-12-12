@@ -8,3 +8,7 @@ backend/uploads/*
 !backend/uploads/.gitkeep
 database/*.db*
 eng.traineddata
+backend/.venv/
+.venv/
+
+hin.traineddata

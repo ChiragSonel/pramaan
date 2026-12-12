@@ -61,14 +61,22 @@ export function rescreenDocument(req, res, next) {
       throw new AppError('You do not have permission to rescreen this document', 403, 'FORBIDDEN');
     }
 
-    db.prepare(`UPDATE documents SET status = 'processing' WHERE id = ?`).run(documentId);
+    const documentTypeHint = typeof req.body?.documentTypeHint === 'string' ? req.body.documentTypeHint.trim() : '';
+    if (documentTypeHint) {
+      db.prepare(`UPDATE documents SET status = 'processing', doc_type_hint = ? WHERE id = ?`).run(
+        documentTypeHint,
+        documentId
+      );
+    } else {
+      db.prepare(`UPDATE documents SET status = 'processing' WHERE id = ?`).run(documentId);
+    }
 
     writeAuditLog({
       userId: req.user.id,
       action: 'RESCREEN_REQUEST',
       targetType: 'document',
       targetId: documentId,
-      metadata: { originalName: docRow.original_name }
+      metadata: { originalName: docRow.original_name, documentTypeHint: documentTypeHint || null }
     });
 
     enqueueScreening(documentId, req.user.id);

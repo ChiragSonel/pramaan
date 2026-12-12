@@ -16,6 +16,10 @@ export default function ScreeningProgressView({
   const [progress, setProgress] = useState(35);
   const [currentStep, setCurrentStep] = useState(2);
   const [isAutoAdvancing, setIsAutoAdvancing] = useState(true);
+  const [liveStatusInfo, setLiveStatusInfo] = useState({
+    ocrStatus: 'Processing OCR...',
+    classificationStatus: 'Pending Classification'
+  });
   const [steps, setSteps] = useState([
     { id: 1, title: '1. Document Uploaded', status: 'completed', time: 'Done' },
     { id: 2, title: '2. Extracting Text', status: 'in-progress', time: 'Running' },
@@ -54,12 +58,20 @@ export default function ScreeningProgressView({
         tick += 1;
 
         if (res?.status === 'passed' || res?.status === 'review' || res?.status === 'rejected') {
+          setLiveStatusInfo({
+            ocrStatus: `Completed (${res.screening?.extractionConfidence ?? '--'}% clarity)`,
+            classificationStatus: `${res.screening?.classificationStatus || 'IDENTIFIED'} (${res.screening?.detectedDocType || 'Document'})`
+          });
           await completeWithDoc(res.document);
           return;
         }
 
         const pct = Math.min(90, 35 + tick * 15);
         const stepNum = Math.min(4, 2 + Math.floor(tick / 2));
+        setLiveStatusInfo({
+          ocrStatus: stepNum <= 2 ? 'Running OpenCV + OCR...' : 'OCR Text Extracted',
+          classificationStatus: stepNum < 3 ? 'Pending Classification' : 'Classifying & Validating...'
+        });
         setProgress(pct);
         setCurrentStep(stepNum);
         setSteps((prev) =>
@@ -234,9 +246,17 @@ export default function ScreeningProgressView({
           <h3 className="text-base font-bold text-slate-900 mb-1">
             Analyzing Document...
           </h3>
-          <p className="text-xs text-slate-500 max-w-sm mb-6 leading-relaxed">
+          <p className="text-xs text-slate-500 max-w-sm mb-3 leading-relaxed">
             Extracting text and running compliance verification (Step {currentStep} of 5).
           </p>
+          <div className="flex flex-wrap items-center justify-center gap-2 mb-5 text-[11px]">
+            <span className="px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">
+              OCR: {liveStatusInfo.ocrStatus}
+            </span>
+            <span className="px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 border border-slate-200 font-semibold">
+              Classification: {liveStatusInfo.classificationStatus}
+            </span>
+          </div>
 
           <div className="relative w-48 h-32 rounded-2xl bg-gradient-to-br from-indigo-500 via-indigo-600 to-blue-700 p-4 shadow-xl shadow-indigo-500/25 flex flex-col justify-between overflow-hidden text-white border border-indigo-400/30">
             <div className="absolute left-0 right-0 h-1 bg-gradient-to-r from-transparent via-cyan-300 to-transparent shadow-[0_0_8px_#38bdf8] animate-scan z-20 pointer-events-none" />

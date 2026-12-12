@@ -7,6 +7,9 @@ import uuid
 import warnings
 
 os.environ.setdefault("FLAGS_allocator_strategy", "auto_growth")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
 warnings.filterwarnings("ignore")
 
 import cv2
@@ -14,7 +17,11 @@ import fitz
 import numpy as np
 from rapidocr import RapidOCR
 
-from preprocess import build_preprocessed_variants, assess_image_quality
+from preprocess import (
+    build_preprocessed_variants,
+    assess_image_quality,
+    enhance_dull_and_low_quality,
+)
 
 _ENGINE = None
 
@@ -22,7 +29,13 @@ _ENGINE = None
 def get_rapidocr():
     global _ENGINE
     if _ENGINE is None:
-        _ENGINE = RapidOCR()
+        _ENGINE = RapidOCR(
+            params={
+                "EngineConfig.onnxruntime.intra_op_num_threads": 2,
+                "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+                "Global.max_side_len": 1600,
+            }
+        )
     return _ENGINE
 
 
@@ -140,9 +153,9 @@ def _clean_rapidocr_token(txt, score):
     cleaned = _SPURIOUS_SCRIPT_RE.sub("", str(txt or "")).strip()
     if not cleaned:
         return ""
-    # Drop pure 1-2 char symbol fragments when RapidOCR misreads logo strokes
-    alnum = re.findall(r"[A-Za-z0-9]", cleaned)
-    if len(alnum) == 0:
+    # Preserve both Latin/digits and Devanagari (Hindi) tokens; drop stray symbol-only logo fragments
+    alnum_or_dev = re.findall(r"[A-Za-z0-9\u0900-\u097F]", cleaned)
+    if len(alnum_or_dev) == 0:
         return ""
     if len(cleaned) <= 2 and float(score) < 0.70:
         return ""
@@ -333,12 +346,13 @@ def analyze_visual_tampering(img, boxes, quality):
     and digital whiteout patches without producing false positives on compressed camera images.
     """
     if img is None or img.size == 0:
-        return {"riskLevel": "low", "score": 0, "signals": []}
+        return {"riskLevel": "high", "score": 0, "signals": []}
 
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
     h, w = gray.shape
     signals = []
-    risk_score = 5
+    # Integrity score (0-100): high score = low risk, low score = high risk
+    integrity_score = 95
 
     # 1. Text-box Laplacian variance outlier check (copy-pasted sharp text over blurry scan)
     # Exclude very top/bottom UI strip edges (e.g. phone status bar on DigiLocker screenshots) & tiny glyphs
@@ -360,7 +374,7 @@ def analyze_visual_tampering(img, boxes, quality):
             max_lap = float(np.max(laps))
             if med_lap > 20.0 and (max_lap / med_lap) > 12.0:
                 signals.append("Detected isolated text region with abnormally high edge sharpness relative to document body.")
-                risk_score += 22
+                integrity_score -= 22
 
     # 2. High-pass local noise consistency across 4x4 tiles
     if not (quality or {}).get("hasShadows") and min(h, w) >= 240:
@@ -378,7 +392,7 @@ def analyze_visual_tampering(img, boxes, quality):
             max_noise = float(np.max(mads))
             if med_noise >= 1.5 and (max_noise / med_noise) > 6.5:
                 signals.append("Localized pixel noise discontinuity across document regions may indicate localized editing.")
-                risk_score += 20
+                integrity_score -= 20
 
     # 3. Synthetic uniform flat patches inside noisy scanned documents (digital overpaint/masking)
     overall_std = float(np.std(gray))
@@ -394,11 +408,11 @@ def analyze_visual_tampering(img, boxes, quality):
                     flat_patches += 1
         if flat_patches >= 2 and flat_patches <= 12:
             signals.append("Uniform flat pixel blocks detected within textured background area.")
-            risk_score += 18
+            integrity_score -= 18
 
-    risk_score = min(95, risk_score)
-    risk_level = "high" if risk_score >= 45 else "medium" if risk_score >= 22 else "low"
-    return {"riskLevel": risk_level, "score": int(risk_score), "signals": signals}
+    integrity_score = max(5, min(100, integrity_score))
+    risk_level = "high" if integrity_score <= 55 else "medium" if integrity_score <= 78 else "low"
+    return {"riskLevel": risk_level, "score": int(integrity_score), "signals": signals}
 
 
 def count_undecoded_ink_regions(img, boxes):
@@ -442,9 +456,92 @@ def count_undecoded_ink_regions(img, boxes):
     return missed_text_blobs >= 2
 
 
+def extract_visual_layout_features(img, lines, boxes, qr_info=None):
+    """Extracts structural and visual cues (aspect ratio, tables, photo patch, emblems, stamps) for universal classification."""
+    if img is None or img.size == 0:
+        return {}
+    h, w = img.shape[:2]
+    aspect = round(float(w) / max(1.0, float(h)), 3)
+    long_short = max(w, h) / max(1.0, float(min(w, h)))
+    is_card_shaped = bool(1.30 <= long_short <= 1.88)
+    is_portrait_page = bool(h > w * 1.12)
+
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+
+    # Detect tabular grid lines (marksheets, bank statements, salary slips, invoices, Vehicle RC)
+    has_table_grid = False
+    try:
+        inv = cv2.bitwise_not(gray)
+        _, bw = cv2.threshold(inv, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        h_k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(25, w // 14), 1))
+        v_k = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(25, h // 14)))
+        h_lines = cv2.morphologyEx(bw, cv2.MORPH_OPEN, h_k)
+        v_lines = cv2.morphologyEx(bw, cv2.MORPH_OPEN, v_k)
+        h_cnt = len(cv2.findContours(h_lines, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0])
+        v_cnt = len(cv2.findContours(v_lines, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0])
+        has_table_grid = bool(h_cnt >= 3 and v_cnt >= 2)
+    except Exception:
+        has_table_grid = False
+
+    # Detect circular/colored stamp or emblem hints and color bands
+    has_colored_header = False
+    has_photo_region = False
+    if img.ndim == 3:
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        top_band = hsv[: max(1, int(h * 0.25)), :, :]
+        sat_mask = (top_band[:, :, 1] > 70) & (top_band[:, :, 2] > 50)
+        has_colored_header = bool(float(np.mean(sat_mask)) > 0.03)
+
+        # Look for portrait-like non-text textured region (ID card photo / passport photo)
+        sat_full = hsv[:, :, 1]
+        if is_card_shaped or is_portrait_page:
+            cell_h, cell_w = max(1, h // 4), max(1, w // 4)
+            for r in range(1, 3):
+                for c in [0, 3]:
+                    patch = sat_full[r * cell_h : (r + 1) * cell_h, c * cell_w : (c + 1) * cell_w]
+                    if patch.size > 0 and float(np.mean(patch)) > 28.0 and float(np.std(patch)) > 18.0:
+                        has_photo_region = True
+                        break
+
+    word_count = sum(len(re.findall(r"[A-Za-z0-9\u0900-\u097F]+", l.get("text", ""))) for l in (lines or []))
+    return {
+        "width": int(w),
+        "height": int(h),
+        "aspectRatio": aspect,
+        "isCardShaped": is_card_shaped,
+        "isPortraitPage": is_portrait_page,
+        "lineCount": len(lines or []),
+        "wordCount": int(word_count),
+        "hasTableGrid": has_table_grid,
+        "hasColoredHeader": has_colored_header,
+        "hasPhotoRegion": has_photo_region,
+        "hasQrCode": bool((qr_info or {}).get("detected") or (qr_info or {}).get("decoded")),
+        "qrFormat": (qr_info or {}).get("format", "NONE"),
+    }
+
+
+def _downscale_for_probe(img, max_edge=1200):
+    h, w = img.shape[:2]
+    long_edge = max(h, w)
+    if long_edge <= max_edge:
+        return img
+    scale = float(max_edge) / float(long_edge)
+    return cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+
+
 def detect_best_orientation(img):
     """Detects 90/180/270-degree orientation using box geometry + RapidOCR cls upright score."""
-    base_res = run_rapidocr_on_image(img, page_num=1)
+    probe_src = _downscale_for_probe(img, 1200)
+    base_res = run_rapidocr_on_image(probe_src, page_num=1)
+    probe_img = probe_src
+    if len(base_res["boxes"]) < 4:
+        # On dark/low-contrast photos, boost visibility before checking orientation
+        boosted = enhance_dull_and_low_quality(probe_src)
+        boosted_res = run_rapidocr_on_image(boosted, page_num=1)
+        if len(boosted_res["boxes"]) > len(base_res["boxes"]):
+            base_res = boosted_res
+            probe_img = boosted
+
     boxes = base_res["boxes"]
 
     vertical_count = 0
@@ -458,10 +555,10 @@ def detect_best_orientation(img):
                 vertical_count += 1
 
     is_vertical = multi_char_boxes >= 2 and (vertical_count / max(1, multi_char_boxes)) >= 0.45
-    upright_0 = check_upright_score(img, boxes) if not is_vertical else -1.0
+    upright_0 = check_upright_score(probe_img, boxes) if not is_vertical else -1.0
 
-    # Fast exit if text is horizontal and clearly upright
-    if not is_vertical and len(boxes) >= 2 and upright_0 >= 0.15 and base_res["avgConfidence"] >= 0.78:
+    # Fast exit only when text is clearly horizontal, upright, and dense enough
+    if not is_vertical and len(boxes) >= 5 and upright_0 >= 0.35 and base_res["avgConfidence"] >= 0.84:
         return img, 0, base_res
 
     candidate_angles = (
@@ -475,12 +572,11 @@ def detect_best_orientation(img):
     )
 
     best_angle = 0
-    best_img = img
     best_res = base_res
     best_total = score_attempt_reliability(base_res) + (upright_0 * 25.0 if not is_vertical else -15.0)
 
     for deg, rot_code in candidate_angles:
-        candidate = cv2.rotate(img, rot_code)
+        candidate = cv2.rotate(probe_img, rot_code)
         cand_res = run_rapidocr_on_image(candidate, page_num=1)
         cand_upright = check_upright_score(candidate, cand_res["boxes"])
         horiz = sum(
@@ -496,9 +592,20 @@ def detect_best_orientation(img):
         if cand_total > best_total:
             best_total = cand_total
             best_angle = deg
-            best_img = candidate
             best_res = cand_res
 
+    best_img = (
+        img
+        if best_angle == 0
+        else cv2.rotate(
+            img,
+            {
+                90: cv2.ROTATE_90_CLOCKWISE,
+                180: cv2.ROTATE_180,
+                270: cv2.ROTATE_90_COUNTERCLOCKWISE,
+            }[best_angle],
+        )
+    )
     return best_img, best_angle, best_res
 
 
@@ -598,11 +705,14 @@ def process_image_array(img, page_num=1, temp_dir=None, skip_preproc=False):
     )
 
     if is_degraded:
-        order = ["dull_enhanced", "shadow_contrast", "deskewed_upscaled", "adaptive_binarized"]
+        if quality.get("isOverexposed"):
+            order = ["glare_corrected", "dull_enhanced", "shadow_contrast", "deskewed_upscaled", "adaptive_binarized"]
+        else:
+            order = ["dull_enhanced", "shadow_contrast", "deskewed_upscaled", "glare_corrected", "adaptive_binarized"]
     elif is_crisp_digital:
         order = ["raw_oriented", "deskewed_upscaled", "dull_enhanced"]
     else:
-        order = ["deskewed_upscaled", "dull_enhanced", "shadow_contrast", "raw_oriented", "adaptive_binarized"]
+        order = ["deskewed_upscaled", "dull_enhanced", "shadow_contrast", "glare_corrected", "raw_oriented", "adaptive_binarized"]
 
     attempts = []
     best_attempt = None
@@ -642,6 +752,9 @@ def process_image_array(img, page_num=1, temp_dir=None, skip_preproc=False):
     has_undecoded = count_undecoded_ink_regions(best_variant_img, best_attempt["boxes"])
     qr_info = inspect_qr_codes(oriented_img)
     tampering_info = analyze_visual_tampering(oriented_img, best_attempt["boxes"], quality)
+    visual_features = extract_visual_layout_features(
+        oriented_img, best_attempt["lines"], best_attempt["boxes"], qr_info
+    )
     best_img_path = None
     if temp_dir:
         os.makedirs(temp_dir, exist_ok=True)
@@ -655,6 +768,7 @@ def process_image_array(img, page_num=1, temp_dir=None, skip_preproc=False):
         "rotationDeg": rot_deg,
         "hasUndecodedRegions": has_undecoded,
         "bestImagePath": best_img_path,
+        "visualFeatures": visual_features,
         "forensics": {
             "qr": qr_info,
             "tampering": tampering_info,
@@ -711,9 +825,10 @@ def run_ocr_pipeline(input_path, temp_dir=None, skip_preproc=False):
         weighted_confs = []
         any_undecoded = False
         qr_info = {"detected": False, "decoded": False, "format": "NONE", "parsedFields": {}}
-        tampering_info = {"riskLevel": "low", "score": 4, "signals": []}
-        max_tamper_score = 0
+        tampering_info = {"riskLevel": "low", "score": 96, "signals": []}
+        min_tamper_score = 100
 
+        visual_features = {}
         for idx in range(page_count):
             page_num = idx + 1
             page = doc[idx]
@@ -722,6 +837,17 @@ def run_ocr_pipeline(input_path, temp_dir=None, skip_preproc=False):
                 all_lines.extend(native_res["lines"])
                 all_boxes.extend(native_res["boxes"])
                 weighted_confs.append((native_res["avgConfidence"], max(1, len(native_res["text"]))))
+                if idx == 0:
+                    rect = page.rect
+                    visual_features = {
+                        "width": int(rect.width),
+                        "height": int(rect.height),
+                        "aspectRatio": round(float(rect.width) / max(1.0, float(rect.height)), 3),
+                        "isCardShaped": bool(1.30 <= (max(rect.width, rect.height) / max(1.0, min(rect.width, rect.height))) <= 1.88),
+                        "isPortraitPage": bool(rect.height > rect.width * 1.12),
+                        "lineCount": len(native_res["lines"]),
+                        "isDigitalPdf": True,
+                    }
                 if idx == 0 and page.get_images(full=True):
                     pix_qr = page.get_pixmap(dpi=150, alpha=False)
                     arr_qr = np.frombuffer(pix_qr.samples, dtype=np.uint8).reshape(pix_qr.height, pix_qr.width, pix_qr.n)
@@ -750,12 +876,14 @@ def run_ocr_pipeline(input_path, temp_dir=None, skip_preproc=False):
                     any_undecoded = True
                 if page_res["bestImagePath"]:
                     best_image_paths.append({"page": page_num, "path": page_res["bestImagePath"]})
+                if not visual_features and page_res.get("visualFeatures"):
+                    visual_features = page_res["visualFeatures"]
                 p_for = page_res.get("forensics") or {}
                 if not qr_info.get("decoded") and (p_for.get("qr", {}).get("decoded") or p_for.get("qr", {}).get("detected")):
                     qr_info = p_for["qr"]
                 t_page = p_for.get("tampering") or {}
-                if t_page.get("score", 0) > max_tamper_score:
-                    max_tamper_score = t_page.get("score", 0)
+                if t_page and t_page.get("score", 100) < min_tamper_score:
+                    min_tamper_score = t_page.get("score", 100)
                     tampering_info = t_page
                 page_summaries.append(
                     {
@@ -774,8 +902,10 @@ def run_ocr_pipeline(input_path, temp_dir=None, skip_preproc=False):
             tampering_info["signals"] = list(tampering_info.get("signals") or []) + [
                 f"PDF producer metadata references graphic design editor ({pdf_meta.get('producer') or pdf_meta.get('creator')})."
             ]
-            tampering_info["score"] = min(95, int(tampering_info.get("score", 0)) + 25)
-            tampering_info["riskLevel"] = "high" if tampering_info["score"] >= 45 else "medium"
+            tampering_info["score"] = max(5, int(tampering_info.get("score", 96)) - 25)
+            tampering_info["riskLevel"] = (
+                "high" if tampering_info["score"] <= 55 else "medium" if tampering_info["score"] <= 78 else "low"
+            )
 
         doc.close()
         total_len = sum(w for _, w in weighted_confs) or 1
@@ -791,6 +921,7 @@ def run_ocr_pipeline(input_path, temp_dir=None, skip_preproc=False):
             "pages": page_summaries,
             "hasUndecodedRegions": any_undecoded,
             "bestImagePaths": best_image_paths,
+            "visualFeatures": visual_features,
             "forensics": {
                 "qr": qr_info,
                 "tampering": tampering_info,
@@ -820,6 +951,7 @@ def run_ocr_pipeline(input_path, temp_dir=None, skip_preproc=False):
         "boxes": best["boxes"],
         "quality": img_res["quality"],
         "hasUndecodedRegions": img_res.get("hasUndecodedRegions", False),
+        "visualFeatures": img_res.get("visualFeatures") or {},
         "forensics": img_res.get("forensics") or {},
         "attempts": [
             {
@@ -853,21 +985,65 @@ def render_pdf_page(pdf_path, page_num, output_path):
     }
 
 
+def merge_files_to_pdf(input_paths, output_path):
+    """Combines multiple uploaded images/PDFs (e.g. Front + Back photos) into a single multi-page PDF."""
+    if not input_paths:
+        raise ValueError("At least one input file is required for merge_pdf mode")
+    out_doc = fitz.open()
+    try:
+        for p in input_paths:
+            ext = os.path.splitext(p)[1].lower()
+            if ext == ".pdf":
+                src = fitz.open(p)
+                try:
+                    out_doc.insert_pdf(src)
+                finally:
+                    src.close()
+            else:
+                img = cv2.imread(p)
+                if img is None:
+                    raise ValueError(f"Unable to decode image file: {p}")
+                h, w = img.shape[:2]
+                scale = min(1.0, 792.0 / max(1, max(w, h)))
+                pw = max(100.0, float(w) * scale)
+                ph = max(100.0, float(h) * scale)
+                page = out_doc.new_page(width=pw, height=ph)
+                page.insert_image(page.rect, filename=p)
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        out_doc.save(output_path, deflate=True)
+        page_count = len(out_doc)
+    finally:
+        out_doc.close()
+
+    return {
+        "ok": True,
+        "pageCount": page_count,
+        "outputPath": output_path,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description="PRAMAAN OCR Pipeline")
-    parser.add_argument("--mode", choices=["ocr", "pdf_page"], default="ocr")
-    parser.add_argument("--input", required=True)
+    parser.add_argument("--mode", choices=["ocr", "pdf_page", "merge_pdf"], default="ocr")
+    parser.add_argument("--input", default=None)
+    parser.add_argument("--inputs", nargs="+", default=None)
     parser.add_argument("--temp-dir", default=None)
     parser.add_argument("--skip-preproc", action="store_true")
     parser.add_argument("--page", type=int, default=1)
     parser.add_argument("--output", default=None)
     args = parser.parse_args()
 
-    if args.mode == "pdf_page":
-        if not args.output:
-            raise ValueError("--output required in pdf_page mode")
+    if args.mode == "merge_pdf":
+        if not args.output or not args.inputs:
+            raise ValueError("--output and --inputs required in merge_pdf mode")
+        result = merge_files_to_pdf(args.inputs, args.output)
+    elif args.mode == "pdf_page":
+        if not args.input or not args.output:
+            raise ValueError("--input and --output required in pdf_page mode")
         result = render_pdf_page(args.input, args.page, args.output)
     else:
+        if not args.input:
+            raise ValueError("--input required in ocr mode")
         result = run_ocr_pipeline(args.input, temp_dir=args.temp_dir, skip_preproc=args.skip_preproc)
 
     print(json.dumps(result, ensure_ascii=False))

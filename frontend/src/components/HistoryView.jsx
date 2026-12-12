@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Search,
   FileText,
@@ -6,7 +6,10 @@ import {
   ChevronRight,
   Plus,
   ShieldCheck,
-  Trash2
+  Trash2,
+  AlertTriangle,
+  X,
+  Calendar
 } from 'lucide-react';
 import { api, normalizeDocument } from '../api/client';
 
@@ -20,12 +23,16 @@ export default function HistoryView({
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [dateFilter, setDateFilter] = useState('All');
+  const [selectedDate, setSelectedDate] = useState('');
   const [sortOrder, setSortOrder] = useState('uploaded_at_desc');
   const [currentPage, setCurrentPage] = useState(1);
+  const dateInputRef = useRef(null);
 
   const [documents, setDocuments] = useState([]);
   const [pagination, setPagination] = useState({ total: 0, page: 1, limit: 5, totalPages: 1 });
   const [loading, setLoading] = useState(false);
+  const [docPendingDelete, setDocPendingDelete] = useState(null);
+  const [isDeleting, setIsDeleting] = useState(false);
 
   const activeQuery = (searchTerm || globalSearchQuery || '').trim();
 
@@ -33,14 +40,24 @@ export default function HistoryView({
     setLoading(true);
     try {
       let from = '';
-      if (dateFilter === 'today') {
-        from = new Date().toISOString().slice(0, 10);
+      let to = '';
+      if (dateFilter === 'custom' && selectedDate) {
+        from = new Date(`${selectedDate}T00:00:00`).toISOString();
+        to = new Date(`${selectedDate}T23:59:59.999`).toISOString();
+      } else if (dateFilter === 'today') {
+        const now = new Date();
+        const yyyy = now.getFullYear();
+        const mm = String(now.getMonth() + 1).padStart(2, '0');
+        const dd = String(now.getDate()).padStart(2, '0');
+        from = new Date(`${yyyy}-${mm}-${dd}T00:00:00`).toISOString();
       } else if (dateFilter === 'last7') {
         const d = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-        from = d.toISOString().slice(0, 10);
+        from = d.toISOString();
       } else if (dateFilter === 'thisMonth') {
         const now = new Date();
-        from = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-01`;
+        const yyyy = now.getFullYear();
+        const mm = String(now.getMonth() + 1).padStart(2, '0');
+        from = new Date(`${yyyy}-${mm}-01T00:00:00`).toISOString();
       }
 
       const res = await api.documents.list({
@@ -49,6 +66,7 @@ export default function HistoryView({
         search: activeQuery,
         status: statusFilter,
         from,
+        to,
         sort: sortOrder
       });
       setDocuments((res.documents || []).map(normalizeDocument));
@@ -58,21 +76,30 @@ export default function HistoryView({
     } finally {
       setLoading(false);
     }
-  }, [currentPage, activeQuery, statusFilter, dateFilter, sortOrder, showToast]);
+  }, [currentPage, activeQuery, statusFilter, dateFilter, selectedDate, sortOrder, showToast]);
 
   useEffect(() => {
     fetchDocuments();
   }, [fetchDocuments]);
 
-  const handleDelete = async (e, doc) => {
+  const handleDeleteClick = (e, doc) => {
     e.stopPropagation();
+    setDocPendingDelete(doc);
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!docPendingDelete || isDeleting) return;
+    setIsDeleting(true);
     try {
-      await api.documents.delete(doc.id);
-      showToast(`Deleted ${doc.name}`, 'info');
+      await api.documents.delete(docPendingDelete.id);
+      showToast(`Deleted ${docPendingDelete.name}`, 'info');
+      setDocPendingDelete(null);
       await fetchDocuments();
       if (onRefreshWorkspace) await onRefreshWorkspace();
     } catch (err) {
       showToast(err.message || 'Failed to delete document', 'error');
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -186,7 +213,16 @@ export default function HistoryView({
             <select
               value={dateFilter}
               onChange={(e) => {
-                setDateFilter(e.target.value);
+                const val = e.target.value;
+                setDateFilter(val);
+                if (val === 'custom') {
+                  setTimeout(() => {
+                    dateInputRef.current?.showPicker?.();
+                    dateInputRef.current?.focus();
+                  }, 0);
+                } else {
+                  setSelectedDate('');
+                }
                 setCurrentPage(1);
               }}
               className="px-3 py-2 rounded-xl border border-slate-200 text-xs text-slate-700 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 cursor-pointer font-medium"
@@ -195,7 +231,46 @@ export default function HistoryView({
               <option value="today">Today</option>
               <option value="last7">Last 7 Days</option>
               <option value="thisMonth">This Month</option>
+              <option value="custom">Choose Date</option>
             </select>
+
+            {dateFilter === 'custom' && (
+              <div className="relative flex items-center">
+                <Calendar className="w-3.5 h-3.5 text-slate-400 pointer-events-none absolute left-2.5" />
+                <input
+                  ref={dateInputRef}
+                  type="date"
+                  value={selectedDate}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setSelectedDate(val);
+                    setCurrentPage(1);
+                  }}
+                  aria-label="Choose date from calendar"
+                  title="Choose date from calendar"
+                  className={`pl-8 ${selectedDate ? 'pr-7' : 'pr-2.5'} py-1.5 rounded-xl border text-xs bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 cursor-pointer font-medium transition-colors ${
+                    selectedDate
+                      ? 'border-indigo-300 text-indigo-700 bg-indigo-50/40'
+                      : 'border-slate-200 text-slate-600'
+                  }`}
+                />
+                {selectedDate && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedDate('');
+                      setDateFilter('All');
+                      setCurrentPage(1);
+                    }}
+                    title="Clear chosen date"
+                    aria-label="Clear chosen date"
+                    className="absolute right-1.5 p-0.5 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            )}
 
             <select
               value={sortOrder}
@@ -302,7 +377,7 @@ export default function HistoryView({
                               View
                             </button>
                             <button
-                              onClick={(e) => handleDelete(e, doc)}
+                              onClick={(e) => handleDeleteClick(e, doc)}
                               className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
                               title="Delete document"
                             >
@@ -363,6 +438,65 @@ export default function HistoryView({
           </>
         )}
       </div>
+
+      {docPendingDelete && (
+        <div
+          className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4 backdrop-blur-xs"
+          onClick={() => {
+            if (!isDeleting) setDocPendingDelete(null);
+          }}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl border border-slate-200 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 border border-rose-200/80 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm text-slate-900">Confirm Delete</h3>
+                  <p className="text-xs text-slate-500 mt-0.5">This action cannot be undone.</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => setDocPendingDelete(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 disabled:opacity-40"
+                aria-label="Close delete confirmation"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Are you sure you want to permanently delete{' '}
+              <strong className="text-slate-900 break-all">{docPendingDelete.name}</strong> and its screening results?
+            </p>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => setDocPendingDelete(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-semibold transition-colors disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={handleConfirmDelete}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shadow-sm transition-colors disabled:opacity-60"
+              >
+                {isDeleting ? 'Deleting...' : 'Delete Document'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

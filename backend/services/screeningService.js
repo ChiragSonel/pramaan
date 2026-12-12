@@ -6,7 +6,7 @@ import { UPLOADS_ROOT } from '../middleware/upload.js';
 import { writeAuditLog } from './auditService.js';
 import { createNotification, notifyPrivilegedReviewers } from './notificationService.js';
 import { extractDocumentMetadata } from './metadataExtractionService.js';
-import { runEnhancedOcr } from './ocrService.js';
+import { runDualSideOcr, runEnhancedOcr } from './ocrService.js';
 import { runOfficialFormatValidation } from './formatValidationService.js';
 import { matchAgainstMockDatabase } from './mockRecordService.js';
 
@@ -17,17 +17,27 @@ let isWorkerRunning = false;
 /**
  * Extracts text, bounding-box lines, and OCR quality metrics using the upgraded multi-attempt pipeline.
  */
-export async function extractDocumentTextWithMetrics(filePath, mimeType) {
+export async function extractDocumentTextWithMetrics(filePath, mimeType, backFilePath = null, backMimeType = null) {
   try {
-    const res = await runEnhancedOcr(filePath, mimeType);
+    const res = backFilePath
+      ? await runDualSideOcr({
+          frontPath: filePath,
+          frontMimeType: mimeType,
+          backPath: backFilePath,
+          backMimeType
+        })
+      : await runEnhancedOcr(filePath, mimeType);
     return {
       text: res.text || '',
+      frontOcrText: res.frontOcrText ?? res.text ?? '',
+      backOcrText: res.backOcrText || '',
       rawOcrConfidence: res.ocrConfidence ?? null,
       pageCount: res.pageCount || 1,
       engineUsed: res.engineUsed || null,
       variantUsed: res.variantUsed || null,
       lines: res.lines || [],
       quality: res.quality || null,
+      visualFeatures: res.visualFeatures || null,
       forensics: res.forensics || null,
       attempts: res.attempts || []
     };
@@ -35,12 +45,15 @@ export async function extractDocumentTextWithMetrics(filePath, mimeType) {
     console.warn('[Text Extraction Warning]:', err?.message || err);
     return {
       text: '',
+      frontOcrText: '',
+      backOcrText: '',
       rawOcrConfidence: null,
       pageCount: 1,
       engineUsed: 'error',
       variantUsed: null,
       lines: [],
       quality: null,
+      visualFeatures: null,
       forensics: null,
       attempts: []
     };
@@ -214,17 +227,38 @@ async function processDocumentScreening(documentId, actorUserId) {
   db.prepare(`UPDATE documents SET status = 'processing' WHERE id = ?`).run(documentId);
 
   const filePath = path.join(UPLOADS_ROOT, docRow.stored_name);
-  const ocrResult = await extractDocumentTextWithMetrics(filePath, docRow.mime_type);
+  const backFilePath = docRow.back_stored_name ? path.join(UPLOADS_ROOT, docRow.back_stored_name) : null;
+  const ocrResult = await extractDocumentTextWithMetrics(
+    filePath,
+    docRow.mime_type,
+    backFilePath,
+    docRow.back_mime_type || null
+  );
   const extractedText = ocrResult.text;
   const rawOcrConfidence = ocrResult.rawOcrConfidence;
 
   const metadataResult = await extractDocumentMetadata({
     extractedText,
+    frontText: ocrResult.frontOcrText || '',
+    backText: ocrResult.backOcrText || '',
     ocrLines: ocrResult.lines,
     originalName: docRow.original_name,
-    rawOcrConfidence
+    rawOcrConfidence,
+    visualFeatures: ocrResult.visualFeatures || {},
+    forensics: ocrResult.forensics || {},
+    documentTypeHint: docRow.doc_type_hint || ''
   });
   const effectiveDocType = metadataResult.documentType || docRow.doc_type;
+
+  if (
+    metadataResult.classificationStatus === 'UNKNOWN DOCUMENT' ||
+    metadataResult.classificationStatus === 'MANUAL REVIEW REQUIRED' ||
+    (rawOcrConfidence !== null && rawOcrConfidence < 60)
+  ) {
+    console.warn(
+      `[Screening Diagnostic] doc=${documentId} status=${metadataResult.classificationStatus} type="${effectiveDocType}" clsConf=${metadataResult.classificationConfidence}% ocrConf=${rawOcrConfidence}% reason="${metadataResult.classificationReason || ''}"`
+    );
+  }
 
   // Dual Verification Check 1: Independent Official Format Validation
   const formatValidation = runOfficialFormatValidation({
@@ -331,12 +365,26 @@ async function processDocumentScreening(documentId, actorUserId) {
     category: metadataResult.category,
     documentType: metadataResult.documentType,
     classificationConfidence: metadataResult.classificationConfidence,
+    classificationConfidenceFloat: metadataResult.classificationConfidenceFloat ?? null,
+    classificationStatus: metadataResult.classificationStatus || 'IDENTIFIED',
+    classificationReason: metadataResult.classificationReason || '',
+    topCandidates: metadataResult.topCandidates || [],
     extractionConfidence: metadataResult.extractionConfidence,
     ocrQuality: metadataResult.ocrQuality,
+    document_category: metadataResult.document_category || metadataResult.category,
+    document_type: metadataResult.document_type || metadataResult.documentType,
+    classification_confidence: metadataResult.classification_confidence ?? null,
+    classification_status: metadataResult.classification_status || metadataResult.classificationStatus || 'IDENTIFIED',
+    front_ocr_text: metadataResult.front_ocr_text ?? ocrResult.frontOcrText ?? '',
+    back_ocr_text: metadataResult.back_ocr_text ?? ocrResult.backOcrText ?? '',
+    extracted_fields: metadataResult.extracted_fields || {},
+    missing_fields: metadataResult.missing_fields || [],
     pageCount: ocrResult.pageCount || 1,
+    hasBackSide: Boolean(docRow.back_stored_name),
     engineUsed: ocrResult.engineUsed,
     variantUsed: ocrResult.variantUsed,
     qualityMetrics: ocrResult.quality,
+    visualFeatures: ocrResult.visualFeatures || null,
     forensics: ocrResult.forensics || null,
     attempts: ocrResult.attempts,
     fields: metadataResult.fields,
@@ -344,7 +392,8 @@ async function processDocumentScreening(documentId, actorUserId) {
     extractedLines: (ocrResult.lines || []).slice(0, 120).map((l) => ({
       text: String(l.text || '').trim(),
       confidence: Number(Number(l.confidence || 0).toFixed(2)),
-      page: l.page || 1
+      page: l.page || 1,
+      side: l.side || 'front'
     }))
   });
   const formatValidationJson = JSON.stringify(formatValidation);
