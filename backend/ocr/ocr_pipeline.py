@@ -18,7 +18,8 @@ import numpy as np
 from rapidocr import RapidOCR
 
 from preprocess import (
-    build_preprocessed_variants,
+    prepare_document_geometry,
+    render_variant,
     assess_image_quality,
     enhance_dull_and_low_quality,
 )
@@ -45,7 +46,7 @@ def poly_to_bbox(poly):
     return [int(round(min(xs))), int(round(min(ys))), int(round(max(xs))), int(round(max(ys)))]
 
 
-def group_boxes_to_lines(raw_items, page_num=1):
+def group_boxes_to_lines(raw_items, page_num=1, min_tol=5.0):
     """
     Sorts OCR boxes in top-to-bottom, left-to-right reading order and clusters
     same-row detections into structured line + cell objects.
@@ -82,7 +83,7 @@ def group_boxes_to_lines(raw_items, page_num=1):
     for box in normalized:
         placed = False
         for row in rows:
-            tol = max(10.0, 0.55 * min(row["median_h"], box["h"]))
+            tol = max(float(min_tol), 0.48 * min(row["median_h"], box["h"]))
             if abs(box["cy"] - row["mean_cy"]) <= tol:
                 row["cells"].append(box)
                 n = len(row["cells"])
@@ -621,6 +622,29 @@ def _boxes_overlap_horizontally(b1, b2):
     return (inter / min_area) > 0.20
 
 
+def _row_already_contains_token(merged_boxes, cand_box):
+    """Prevents complementary box merging from duplicating text already present on the same row."""
+    c_txt = re.sub(r"[^a-z0-9\u0900-\u097F]+", " ", str(cand_box.get("text") or "").lower()).strip()
+    if len(c_txt) < 3:
+        return False
+    cb = cand_box.get("box") or [0, 0, 0, 0]
+    c_cy = (cb[1] + cb[3]) / 2.0
+    c_h = max(8.0, float(cb[3] - cb[1]))
+    row_tokens = []
+    for pb in merged_boxes:
+        p_box = pb.get("box") or [0, 0, 0, 0]
+        p_cy = (p_box[1] + p_box[3]) / 2.0
+        p_h = max(8.0, float(p_box[3] - p_box[1]))
+        if abs(c_cy - p_cy) <= max(10.0, 0.7 * min(c_h, p_h)):
+            p_txt = re.sub(r"[^a-z0-9\u0900-\u097F]+", " ", str(pb.get("text") or "").lower()).strip()
+            if p_txt:
+                row_tokens.append(p_txt)
+    if not row_tokens:
+        return False
+    joined_row = " ".join(row_tokens)
+    return c_txt in joined_row
+
+
 def merge_complementary_boxes(primary_res, candidate_res, page_num=1):
     """
     Recovers high-confidence non-overlapping words discovered by an alternate OpenCV variant,
@@ -647,7 +671,7 @@ def merge_complementary_boxes(primary_res, candidate_res, page_num=1):
                 break
 
         if overlap_idx == -1:
-            if len(c_txt) >= 3:
+            if len(c_txt) >= 3 and not _row_already_contains_token(merged_boxes, cb):
                 merged_boxes.append(dict(cb))
                 changed = True
         else:
@@ -686,9 +710,10 @@ def process_image_array(img, page_num=1, temp_dir=None, skip_preproc=False):
         }
 
     oriented_img, rot_deg, _ = detect_best_orientation(img)
-    prep = build_preprocessed_variants(oriented_img)
-    quality = {**prep["quality"], "orientationRotationDeg": rot_deg}
-    variants = prep["variants"]
+    geom = prepare_document_geometry(oriented_img)
+    quality = {**geom["quality"], "orientationRotationDeg": rot_deg}
+    deskewed_img = geom["deskewed"]
+    upscaled_img = geom["upscaled"]
 
     is_dull = bool(quality.get("isDull"))
     is_degraded = (
@@ -705,22 +730,29 @@ def process_image_array(img, page_num=1, temp_dir=None, skip_preproc=False):
     )
 
     if is_degraded:
-        if quality.get("isOverexposed"):
+        if quality.get("isBlurry"):
+            if quality.get("isOverexposed"):
+                order = ["deblurred", "glare_corrected", "dull_enhanced", "shadow_contrast", "deskewed_upscaled", "adaptive_binarized"]
+            else:
+                order = ["deblurred", "dull_enhanced", "shadow_contrast", "glare_corrected", "deskewed_upscaled", "adaptive_binarized"]
+        elif quality.get("isOverexposed"):
             order = ["glare_corrected", "dull_enhanced", "shadow_contrast", "deskewed_upscaled", "adaptive_binarized"]
         else:
             order = ["dull_enhanced", "shadow_contrast", "deskewed_upscaled", "glare_corrected", "adaptive_binarized"]
     elif is_crisp_digital:
         order = ["raw_oriented", "deskewed_upscaled", "dull_enhanced"]
     else:
-        order = ["deskewed_upscaled", "dull_enhanced", "shadow_contrast", "glare_corrected", "raw_oriented", "adaptive_binarized"]
+        order = ["deskewed_upscaled", "deblurred", "dull_enhanced", "shadow_contrast", "glare_corrected", "raw_oriented", "adaptive_binarized"]
 
     attempts = []
     best_attempt = None
     best_reliability = -1.0
-    best_variant_img = variants[order[0]]
+    best_variant_img = None
 
     for idx, v_name in enumerate(order):
-        v_img = variants[v_name]
+        v_img = render_variant(v_name, deskewed_img, upscaled_img)
+        if best_variant_img is None:
+            best_variant_img = v_img
         res = run_rapidocr_on_image(v_img, page_num=page_num)
         res["variant"] = v_name
         rel = score_attempt_reliability(res)
@@ -735,10 +767,11 @@ def process_image_array(img, page_num=1, temp_dir=None, skip_preproc=False):
         word_count = len(re.findall(r"[A-Za-z0-9\u0900-\u097F]{2,}", res["text"]))
         if idx == 0 and is_crisp_digital and res["avgConfidence"] >= 0.94 and word_count >= 12:
             break
-        # On dull/degraded camera photos, ALWAYS run at least top 3 enhancement filters
-        # so complementary missing/faded words get recovered cleanly.
+        # On degraded photos, test top 3 targeted filters, then exit early if confidence is already high
         if is_degraded and idx < 2:
             continue
+        if is_degraded and idx >= 2 and best_attempt["avgConfidence"] >= 0.955 and word_count >= 14:
+            break
         if idx >= 1 and best_attempt["avgConfidence"] >= 0.95 and word_count >= 16 and not is_degraded:
             break
 
@@ -793,7 +826,7 @@ def extract_native_pdf_page(page, page_num):
             }
         )
 
-    lines, boxes = group_boxes_to_lines(clean_words, page_num=page_num)
+    lines, boxes = group_boxes_to_lines(clean_words, page_num=page_num, min_tol=2.0)
     full_text = "\n".join(line["text"] for line in lines)
     alpha_words = re.findall(r"[A-Za-z0-9\u0900-\u097F]{2,}", full_text)
     readable_chars = len(re.findall(r"[A-Za-z0-9\u0900-\u097F\s.,:/\-()₹$%@#&]", full_text))

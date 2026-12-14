@@ -443,6 +443,26 @@ export async function runEnhancedOcr(filePath, mimeType, options = {}) {
 
       finalResult = normalizeResultPunctuation(finalResult);
       const ocrConfidencePct = Math.max(10, Math.min(99, Math.round(Number(finalResult.avgConfidence || 0) * 100)));
+
+      // Capture the preprocessed enhanced image in memory only when Gemini is configured
+      let enhancedImageBase64 = null;
+      let enhancedImageMimeType = null;
+      if ((process.env.GEMINI_API_KEY || '').trim()) {
+        const enhancedPath = primaryResult.bestImagePaths?.[0]?.path || null;
+        const candidatePath = enhancedPath || (mimeType === 'image/jpeg' || mimeType === 'image/png' ? resolvedFilePath : null);
+        if (candidatePath) {
+          try {
+            const buf = await fs.readFile(candidatePath);
+            if (buf.length > 0 && buf.length <= 4 * 1024 * 1024) {
+              enhancedImageBase64 = buf.toString('base64');
+              enhancedImageMimeType = enhancedPath ? 'image/png' : mimeType;
+            }
+          } catch {
+            // Non-fatal: continue without image attachment
+          }
+        }
+      }
+
       return {
         text: finalResult.text.trim(),
         ocrConfidence: ocrConfidencePct,
@@ -454,7 +474,9 @@ export async function runEnhancedOcr(filePath, mimeType, options = {}) {
         quality: finalResult.quality || null,
         visualFeatures: finalResult.visualFeatures || null,
         forensics: finalResult.forensics || null,
-        attempts: finalResult.attempts || []
+        attempts: finalResult.attempts || [],
+        enhancedImageBase64,
+        enhancedImageMimeType
       };
     }
 
@@ -669,6 +691,8 @@ export async function runDualSideOcr({
     attempts: [
       ...(frontOcr.attempts || []).map((a) => ({ ...a, side: 'front' })),
       ...(backOcr.attempts || []).map((a) => ({ ...a, side: 'back' }))
-    ]
+    ],
+    enhancedImageBase64: frontOcr.enhancedImageBase64 || backOcr.enhancedImageBase64 || null,
+    enhancedImageMimeType: frontOcr.enhancedImageMimeType || backOcr.enhancedImageMimeType || null
   };
 }

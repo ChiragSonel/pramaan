@@ -94,6 +94,23 @@ def apply_condition(bgr, cond):
     if cond == "high_res":
         h, w = bgr.shape[:2]
         return cv2.resize(bgr, (1700, max(900, int(1700 * h / w))), interpolation=cv2.INTER_CUBIC)
+    if cond == "rotated_90":
+        return cv2.rotate(bgr, cv2.ROTATE_90_CLOCKWISE)
+    if cond == "shadow":
+        h, w = bgr.shape[:2]
+        # Strong diagonal shadow gradient across half the document
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        diag = (xx / max(1.0, float(w)) + yy / max(1.0, float(h))) * 0.5
+        mask = np.clip(1.0 - 0.58 * np.clip((diag - 0.32) * 2.2, 0.0, 1.0), 0.38, 1.0)[:, :, None]
+        return np.clip(bgr.astype(np.float32) * mask, 10, 255).astype(np.uint8)
+    if cond == "desk_perspective":
+        h, w = bgr.shape[:2]
+        cw, ch = int(w * 1.4), int(h * 1.45)
+        desk = np.full((ch, cw, 3), (42, 36, 30), dtype=np.uint8)
+        src = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+        dst = np.float32([[cw * 0.16, ch * 0.14], [cw * 0.86, ch * 0.19], [cw * 0.81, ch * 0.84], [cw * 0.13, ch * 0.80]])
+        mat = cv2.getPerspectiveTransform(src, dst)
+        return cv2.warpPerspective(bgr, mat, (cw, ch), dst=desk, borderMode=cv2.BORDER_TRANSPARENT)
     return bgr
 
 manifest = []
@@ -124,6 +141,34 @@ function normCompare(str = '') {
   return String(str || '')
     .toLowerCase()
     .replace(/[^a-z0-9]/g, '');
+}
+
+function computeTokenCharAccuracy(expectedLines = [], actualText = '') {
+  const expectedNorm = normCompare((expectedLines || []).join(' '));
+  const actualNorm = normCompare(actualText || '');
+  if (!expectedNorm) return 100;
+  // Compare expected word tokens against extracted OCR tokens for stable, order-independent CER estimate
+  const expWords = (expectedLines || [])
+    .join(' ')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 2);
+  const actWords = new Set(
+    String(actualText || '')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((w) => w.length >= 2)
+  );
+  if (expWords.length === 0) return actualNorm.length > 0 ? 100 : 0;
+  let matchedChars = 0;
+  let totalChars = 0;
+  for (const w of expWords) {
+    totalChars += w.length;
+    if (actWords.has(w) || actualNorm.includes(w)) {
+      matchedChars += w.length;
+    }
+  }
+  return Math.round((matchedChars / Math.max(1, totalChars)) * 100);
 }
 
 const TEST_CASES = [
@@ -423,6 +468,248 @@ const TEST_CASES = [
       registrationNumber: '27AABCU9603R1ZM',
       issueDate: '05/04/2023'
     }
+  },
+  {
+    id: 'aadhaar_rotated_90',
+    expectedCategory: 'Identity',
+    expectedType: 'Aadhaar Card',
+    condition: 'rotated_90',
+    photo: true,
+    frontLines: [
+      'Government of India',
+      'Unique Identification Authority of India',
+      'Kiran Deshmukh',
+      'DOB: 03/04/1990',
+      'Gender: Female',
+      '8412 5509 3317'
+    ],
+    expectedFields: {
+      fullName: 'Kiran Deshmukh',
+      dateOfBirth: '03/04/1990',
+      gender: 'Female',
+      documentNumber: '8412 5509 3317'
+    }
+  },
+  {
+    id: 'aadhaar_shadow_pin',
+    expectedCategory: 'Identity',
+    expectedType: 'Aadhaar Card',
+    condition: 'shadow',
+    photo: true,
+    frontLines: [
+      'Government of India',
+      'Suresh Iyer',
+      'DOB: 19/12/1988',
+      'Gender: Male',
+      '5623 9941 7028'
+    ],
+    backLines: [
+      'Unique Identification Authority of India',
+      'Address: S/O Raman Iyer, 14 Anna Salai,',
+      'Teynampet, Chennai, Tamil Nadu - 600018',
+      '5623 9941 7028'
+    ],
+    expectedFields: {
+      fullName: 'Suresh Iyer',
+      fathersName: 'Raman Iyer',
+      dateOfBirth: '19/12/1988',
+      documentNumber: '5623 9941 7028',
+      pinCode: '600018'
+    }
+  },
+  {
+    id: 'pan_desk_bilingual',
+    expectedCategory: 'Identity',
+    expectedType: 'PAN Card',
+    condition: 'desk_perspective',
+    photo: true,
+    color: [45, 95, 165],
+    frontLines: [
+      'INCOME TAX DEPARTMENT GOVT. OF INDIA',
+      'Permanent Account Number Card',
+      'PQRSX7890L',
+      '/Name',
+      'MANISH TIWARI',
+      "f/Father's Name",
+      'DINESH TIWARI',
+      'Date of Birth: 25/01/1997'
+    ],
+    expectedFields: {
+      fullName: 'MANISH TIWARI',
+      fathersName: 'DINESH TIWARI',
+      documentNumber: 'PQRSX7890L',
+      dateOfBirth: '25/01/1997'
+    }
+  },
+  {
+    id: 'dl_tilted_alt',
+    expectedCategory: 'Identity',
+    expectedType: 'Driving Licence',
+    condition: 'tilted',
+    photo: true,
+    frontLines: [
+      'UNION OF INDIA DRIVING LICENCE',
+      'DL No: KA05 20210045678',
+      'Name: POOJA RAO',
+      'DOB: 11/07/1995',
+      'Issue Date: 08/03/2021',
+      'Valid Till: 07/03/2041'
+    ],
+    expectedFields: {
+      fullName: 'POOJA RAO',
+      documentNumber: 'KA05 20210045678',
+      dateOfBirth: '11/07/1995',
+      expiryDate: '07/03/2041'
+    }
+  },
+  {
+    id: 'passport_mrz_layout',
+    expectedCategory: 'Identity',
+    expectedType: 'Passport',
+    condition: 'blurry',
+    width: 1150,
+    height: 820,
+    photo: true,
+    color: [22, 42, 82],
+    frontLines: [
+      'REPUBLIC OF INDIA PASSPORT',
+      'Surname: KULKARNI',
+      'Given Name: SANJAY',
+      'Passport No: M8291045',
+      'Date of Birth: 14/02/1989',
+      'Date of Expiry: 13/02/2031',
+      'P<INDKULKARNI<<SANJAY<<<<<<<<<<<<<<<<<<<<<<<',
+      'M8291045<4IND8902145M3102134<<<<<<<<<<<<<<<2'
+    ],
+    expectedFields: {
+      documentNumber: 'M8291045',
+      dateOfBirth: '14/02/1989',
+      expiryDate: '13/02/2031'
+    }
+  },
+  {
+    id: 'income_cert_unseen',
+    expectedCategory: 'Government Certificate',
+    expectedType: 'Income Certificate',
+    condition: 'clear',
+    width: 1100,
+    height: 1200,
+    frontLines: [
+      'GOVERNMENT OF MAHARASHTRA - INCOME CERTIFICATE',
+      'Certificate No: INC/2025/44812',
+      'Applicant Name: PRANAV JOSHI',
+      'Father Name: MILIND JOSHI',
+      'Annual Family Income: Rs. 240000',
+      'Issuing Authority: Tehsildar Pune',
+      'Issue Date: 18/05/2025',
+      'Address: 72 Sadashiv Peth, Pune - 411030'
+    ],
+    expectedFields: {
+      fullName: 'PRANAV JOSHI',
+      fathersName: 'MILIND JOSHI',
+      documentNumber: 'INC/2025/44812',
+      pinCode: '411030'
+    }
+  },
+  {
+    id: 'digilocker_aadhaar_masked',
+    expectedCategory: 'Identity',
+    expectedType: 'Aadhaar Card',
+    condition: 'clear',
+    width: 1100,
+    height: 1200,
+    photo: true,
+    frontLines: [
+      'DIGILOCKER - UNIQUE IDENTIFICATION AUTHORITY OF INDIA',
+      'Government of India - Aadhaar',
+      'Name: AAKASH MISHRA',
+      'DOB: 16/09/1999',
+      'Gender: Male',
+      'Masked Aadhaar: XXXX XXXX 9182',
+      'Address: S/O Rakesh Mishra, 88 Civil Lines,',
+      'Prayagraj, Uttar Pradesh - 211001',
+      'Verified by DigiLocker'
+    ],
+    expectedFields: {
+      fullName: 'AAKASH MISHRA',
+      fathersName: 'Rakesh Mishra',
+      dateOfBirth: '16/09/1999',
+      documentNumber: 'XXXX XXXX 9182',
+      pinCode: '211001'
+    }
+  },
+  {
+    id: 'digilocker_pan_record',
+    expectedCategory: 'Identity',
+    expectedType: 'PAN Card',
+    condition: 'clear',
+    width: 1100,
+    height: 1100,
+    frontLines: [
+      'DIGILOCKER PAN VERIFICATION RECORD',
+      'Permanent Account Number: LMNPQ4567R',
+      'Income Tax Department Govt. of India',
+      'Name: SHRUTI NAIK',
+      'Date of Birth: 21/07/1996',
+      'Gender: Female',
+      'Powered by DigiLocker'
+    ],
+    expectedFields: {
+      fullName: 'SHRUTI NAIK',
+      documentNumber: 'LMNPQ4567R',
+      dateOfBirth: '21/07/1996',
+      gender: 'Female'
+    }
+  },
+  {
+    id: 'digilocker_dl_morth',
+    expectedCategory: 'Identity',
+    expectedType: 'Driving Licence',
+    condition: 'clear',
+    width: 1100,
+    height: 1150,
+    photo: true,
+    frontLines: [
+      'MINISTRY OF ROAD TRANSPORT & HIGHWAYS - DIGILOCKER',
+      'Driving Licence',
+      'DL No: MH12-2019-0076543',
+      'Name: VARUN DESAI',
+      'S/D/W of: PRAKASH DESAI',
+      'DOB: 02/11/1994',
+      'Issue Date: 10/06/2019',
+      'Valid Till: 09/06/2039'
+    ],
+    expectedFields: {
+      fullName: 'VARUN DESAI',
+      fathersName: 'PRAKASH DESAI',
+      documentNumber: 'MH12-2019-0076543',
+      dateOfBirth: '02/11/1994',
+      expiryDate: '09/06/2039'
+    }
+  },
+  {
+    id: 'digilocker_12th_cbse',
+    expectedCategory: 'Educational',
+    expectedType: '12th Marksheet',
+    condition: 'clear',
+    width: 1100,
+    height: 1350,
+    table: true,
+    frontLines: [
+      'CENTRAL BOARD OF SECONDARY EDUCATION - DIGILOCKER',
+      'SENIOR SCHOOL CERTIFICATE EXAMINATION MARKS STATEMENT',
+      "Candidate's Name: RITIKA SEN",
+      'Roll No: 16284930',
+      'School: Kendriya Vidyalaya',
+      'Passing Year: 2022',
+      'Result: PASS',
+      'Digitally signed on 22/07/2022'
+    ],
+    expectedFields: {
+      studentName: 'RITIKA SEN',
+      rollNumber: '16284930',
+      passingYear: '2022'
+    }
   }
 ];
 
@@ -496,6 +783,9 @@ async function main() {
           }
         }
 
+        const expectedLines = [...(tc.frontLines || []), ...(tc.backLines || [])];
+        const charAccuracyPct = computeTokenCharAccuracy(expectedLines, ocrRes.text);
+
         results.push({
           id: tc.id,
           condition: tc.condition,
@@ -505,6 +795,7 @@ async function main() {
           classificationStatus: meta.classificationStatus,
           classificationConfidence: meta.classificationConfidence,
           classificationMatch: clsMatch,
+          charAccuracyPct,
           ocrConfidence: ocrRes.ocrConfidence,
           formatStatus: fmtVal.status,
           formatRisk: fmtVal.formatRiskLevel,
@@ -521,12 +812,17 @@ async function main() {
       }
     }
 
+    const totalIncorrectFields = results.reduce((acc, r) => acc + ((r.incorrectFields || []).length), 0);
     const summary = {
       totalCases: manifest.length,
+      charRecognitionAccuracyPct: Math.round(
+        results.reduce((a, r) => a + (Number(r.charAccuracyPct) || 0), 0) / Math.max(1, results.filter((r) => typeof r.charAccuracyPct === 'number').length)
+      ),
       classificationCorrect: clsPassed,
       classificationAccuracyPct: Math.round((clsPassed / Math.max(1, manifest.length)) * 100),
       totalExpectedFields,
       totalMatchedFields,
+      incorrectFieldsCount: totalIncorrectFields,
       fieldExtractionAccuracyPct: Math.round((totalMatchedFields / Math.max(1, totalExpectedFields)) * 100),
       avgOcrConfidence: Math.round(
         results.reduce((a, r) => a + (Number(r.ocrConfidence) || 0), 0) / Math.max(1, results.filter((r) => r.ocrConfidence).length)

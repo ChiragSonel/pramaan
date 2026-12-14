@@ -106,14 +106,33 @@ def detect_and_warp_document(img):
             if max_w < 200 or max_h < 200:
                 continue
 
-            # Reject accidental inner table/box crops only when outer region is pure white paper margin
+            # Reject accidental inner table/box crops when outside region is paper or holds header/text
             mask = np.zeros((h, w), dtype=np.uint8)
             cv2.fillPoly(mask, [pts_full.astype(np.int32)], 255)
             outer_mask = cv2.bitwise_not(mask)
-            inner_mean = float(cv2.mean(gray, mask=mask)[0])
-            outer_mean = float(cv2.mean(gray, mask=outer_mask)[0])
-            if outer_mean >= 230.0 and abs(inner_mean - outer_mean) < 12.0:
+            inner_vals = gray[mask > 0]
+            outer_vals = gray[outer_mask > 0]
+            if inner_vals.size == 0 or outer_vals.size == 0:
                 continue
+
+            inner_mean = float(np.mean(inner_vals))
+            outer_mean = float(np.mean(outer_vals))
+            inner_p80 = float(np.percentile(inner_vals, 80))
+            outer_p80 = float(np.percentile(outer_vals, 80))
+
+            # If most of the outer area has paper-level brightness matching the inner area
+            # (including under low-light conditions), the contour is an inner table/border.
+            if outer_p80 >= 85.0 and abs(inner_p80 - outer_p80) < 28.0 and abs(inner_mean - outer_mean) < 35.0:
+                continue
+            if outer_mean >= 210.0 and abs(inner_mean - outer_mean) < 25.0:
+                continue
+
+            # Reject contours that leave a large paper header/footer outside
+            min_y = float(min(tl[1], tr[1]))
+            max_y = float(max(bl[1], br[1]))
+            if ratio < 0.55 and (min_y > h * 0.22 or (h - max_y) > h * 0.25):
+                if outer_p80 >= 85.0 and abs(inner_p80 - outer_p80) < 40.0:
+                    continue
 
             dst = np.array(
                 [[0, 0], [max_w - 1, 0], [max_w - 1, max_h - 1], [0, max_h - 1]],
@@ -310,6 +329,31 @@ def adaptive_binarize(img):
     return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
 
 
+def deblur_and_sharpen(img):
+    """
+    Reduces motion/focus blur on document photos via bilateral edge-preserving denoising,
+    two-scale Laplacian/unsharp edge restoration on LAB luminance, and mild CLAHE.
+    """
+    bgr = img if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    l_chan, a_chan, b_chan = cv2.split(lab)
+
+    # Smooth compression/sensor ringing while preserving glyph edges
+    clean_l = cv2.bilateralFilter(l_chan, 5, 22, 22)
+
+    # Coarse + fine unsharp mask to recover blurred character strokes
+    coarse_blur = cv2.GaussianBlur(clean_l, (0, 0), 2.0)
+    deblurred_l = cv2.addWeighted(clean_l, 1.55, coarse_blur, -0.55, 0)
+    fine_blur = cv2.GaussianBlur(deblurred_l, (0, 0), 0.9)
+    deblurred_l = cv2.addWeighted(deblurred_l, 1.35, fine_blur, -0.35, 0)
+
+    clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
+    deblurred_l = clahe.apply(deblurred_l)
+
+    merged = cv2.merge([deblurred_l, a_chan, b_chan])
+    return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
+
+
 def enhance_glare_and_overexposed(img):
     """Recovers washed-out or bright/glare-heavy text via adaptive gamma darkening + CLAHE."""
     bgr = img if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
@@ -330,22 +374,25 @@ def enhance_glare_and_overexposed(img):
     return cv2.addWeighted(merged, 1.3, gaussian, -0.3, 0)
 
 
-def build_preprocessed_variants(img):
+_VARIANT_BUILDERS = {
+    "shadow_contrast": enhance_shadow_and_contrast,
+    "dull_enhanced": enhance_dull_and_low_quality,
+    "deblurred": deblur_and_sharpen,
+    "glare_corrected": enhance_glare_and_overexposed,
+    "adaptive_binarized": adaptive_binarize,
+}
+
+
+def prepare_document_geometry(img):
     """
-    Runs geometric correction (perspective + deskew + upscaling) and generates
-    quality-guided enhancement variants while preserving the original array untouched.
+    Inspects image quality and runs geometric normalization (perspective crop, deskew,
+    and small-text upscaling) without eagerly rendering all enhancement filters.
     """
     raw_quality = assess_image_quality(img)
     warped, perspective_applied = detect_and_warp_document(img)
     skew_angle = estimate_skew_angle(warped)
     deskewed = rotate_image_bound(warped, skew_angle)
     upscaled, scale = upscale_for_small_text(deskewed)
-
-    shadow_contrast = enhance_shadow_and_contrast(upscaled)
-    dull_enhanced = enhance_dull_and_low_quality(upscaled)
-    glare_corrected = enhance_glare_and_overexposed(upscaled)
-    binary = adaptive_binarize(upscaled)
-
     return {
         "quality": {
             **raw_quality,
@@ -353,12 +400,38 @@ def build_preprocessed_variants(img):
             "skewAngleDeg": skew_angle,
             "upscaleFactor": scale,
         },
-        "variants": {
-            "raw_oriented": deskewed,
-            "deskewed_upscaled": upscaled,
-            "shadow_contrast": shadow_contrast,
-            "dull_enhanced": dull_enhanced,
-            "glare_corrected": glare_corrected,
-            "adaptive_binarized": binary,
-        },
+        "deskewed": deskewed,
+        "upscaled": upscaled,
+    }
+
+
+def render_variant(variant_name, deskewed, upscaled):
+    """Renders a single named enhancement variant on demand."""
+    if variant_name == "raw_oriented":
+        return deskewed
+    if variant_name == "deskewed_upscaled":
+        return upscaled
+    builder = _VARIANT_BUILDERS.get(variant_name)
+    return builder(upscaled) if builder else upscaled
+
+
+def build_preprocessed_variants(img):
+    """
+    Runs geometric correction (perspective + deskew + upscaling) and generates
+    quality-guided enhancement variants while preserving the original array untouched.
+    """
+    geom = prepare_document_geometry(img)
+    deskewed = geom["deskewed"]
+    upscaled = geom["upscaled"]
+
+    variants = {
+        "raw_oriented": deskewed,
+        "deskewed_upscaled": upscaled,
+    }
+    for name in _VARIANT_BUILDERS:
+        variants[name] = render_variant(name, deskewed, upscaled)
+
+    return {
+        "quality": geom["quality"],
+        "variants": variants,
     }

@@ -205,7 +205,7 @@ export function classifyDocumentUniversal({
   const hasMaskedAadhaar = /\b[xX*]{4,8}\s?\d{4}\b/.test(combinedText);
   const hasVid = /\bvid\s*[:\-]?\s*\d{4}\s?\d{4}\s?\d{4}\s?\d{4}\b/i.test(combinedText);
   const hasEpic = /\b[A-Z]{3}\d{7}\b/.test(combinedText);
-  const hasDlNo = /\b[A-Z]{2}[- ]?\d{2}[- ]?(?:19|20)\d{2}\d{7}\b/.test(combinedText);
+  const hasDlNo = /\b[A-Z]{2}[- ]?\d{2}[- ]?(?:19|20)\d{2}[- ]?\d{7}\b/.test(combinedText);
   const hasRcMark = /\b[A-Z]{2}[- ]?\d{1,2}[- ]?[A-Z]{1,3}[- ]?\d{4}\b/.test(combinedText);
   const hasUdyam = /\bUDYAM-[A-Z]{2}-\d{2}-\d{7}\b/i.test(combinedText);
   const hasCin = /\b[LU]\d{5}[A-Z]{2}\d{4}[A-Z]{3}\d{6}\b/.test(combinedText);
@@ -278,7 +278,7 @@ export function classifyDocumentUniversal({
       score: () => {
         let s = 0;
         if (hasAny(lower, ['driving licence', 'driving license', 'driver license', 'union of india', 'indian union driving'])) s += 7.5;
-        if (hasAny(lower, ['dl no', 'class of vehicle', 'cov', 'lmv', 'mcwg', 'valid till', 'non-transport', 'transport', 'licensing authority', 'sarathi'])) s += 3.5;
+        if (hasAny(lower, ['dl no', 'dl number', 'class of vehicle', 'cov', 'lmv', 'mcwg', 'valid till', 'non-transport', 'transport', 'licensing authority', 'sarathi', 'ministry of road transport', 'morth', 'parivahan'])) s += 3.5;
         if (hasDlNo) s += 4.5;
         if (vis.isCardShaped) s += 1.0;
         if (frontLower && backLower && hasAny(backLower, ['class of vehicle', 'cov', 'lmv', 'valid'])) s += 1.5;
@@ -296,7 +296,7 @@ export function classifyDocumentUniversal({
         if (hasAny(lower, ['mark sheet', 'marksheet', 'marks statement', 'statement of marks', 'grade sheet', 'अंकसूची', 'अंक तालिका'])) s += 4.5;
         if (countHits(lower, ['roll no', 'roll number', 'subject', 'marks obtained', 'total marks', 'percentage', 'cgpa', 'result', 'pass']) >= 2) s += 2.5;
         if (vis.hasTableGrid) s += 1.2;
-        if (hasAny(lower, ['12th', 'class xii', 'higher secondary', 'intermediate', 'senior secondary', 'hsc'])) s -= 5.0;
+        if (hasAny(lower, ['12th', 'class xii', 'higher secondary', 'intermediate', 'senior secondary', 'senior school', 'hsc'])) s -= 5.0;
         if (hasAny(lower, ['semester', 'b.tech', 'b.sc', 'b.com', 'b.a.', 'sgpa', 'university'])) s -= 3.5;
         return s;
       }
@@ -306,7 +306,7 @@ export function classifyDocumentUniversal({
       documentType: '12th Marksheet',
       score: () => {
         let s = 0;
-        if (hasAny(lower, ['12th', 'class xii', 'class-xii', 'hsc', 'higher secondary', 'senior secondary', 'intermediate', 'aissce', 'puc ii', 'plus two'])) s += 5.5;
+        if (hasAny(lower, ['12th', 'class xii', 'class-xii', 'hsc', 'higher secondary', 'senior secondary', 'senior school', 'intermediate', 'aissce', 'puc ii', 'plus two'])) s += 5.5;
         if (hasAny(lower, ['mark sheet', 'marksheet', 'marks statement', 'statement of marks', 'grade sheet'])) s += 4.5;
         if (countHits(lower, ['roll no', 'roll number', 'subject', 'marks obtained', 'total marks', 'percentage', 'result', 'pass']) >= 2) s += 2.5;
         if (vis.hasTableGrid) s += 1.2;
@@ -582,9 +582,9 @@ export function classifyDocumentUniversal({
       documentType: 'Vehicle RC',
       score: () => {
         let s = 0;
-        if (hasAny(lower, ['certificate of registration', 'vehicle rc', 'registration certificate', 'form 23', 'form 23a']) && hasAny(lower, ['chassis', 'engine', 'vehicle', 'registering authority', 'regn', 'fuel'])) s += 8.0;
-        if (hasAny(lower, ['chassis no', 'engine no', 'registering authority', 'cubic capacity', 'unladen weight', 'seating capacity'])) s += 4.5;
-        if (hasRcMark && hasAny(lower, ['chassis', 'engine', 'owner', 'fuel', 'rto'])) s += 3.5;
+        if (hasAny(lower, ['certificate of registration', 'vehicle rc', 'registration certificate', 'form 23', 'form 23a', 'registration of vehicles']) && hasAny(lower, ['chassis', 'engine', 'vehicle', 'registering authority', 'regn', 'fuel', 'parivahan', 'vahan'])) s += 8.0;
+        if (hasAny(lower, ['chassis no', 'engine no', 'registering authority', 'cubic capacity', 'unladen weight', 'seating capacity', 'regn. no', 'regn no', 'parivahan', 'vahan'])) s += 4.5;
+        if (hasRcMark && hasAny(lower, ['chassis', 'engine', 'owner', 'fuel', 'rto', 'regn'])) s += 3.5;
         return s;
       }
     },

@@ -193,8 +193,8 @@ function getSpecForDocument(category, documentType) {
       requiredFields: ['fullName', 'dateOfBirth', 'gender', 'documentNumber'],
       optionalFields: ['address', 'issueDate'],
       headerKeywords: ['government of india', 'unique identification', 'uidai', 'aadhaar', 'आधार'],
-      idRegex: /^(?:[2-9]\d{3}\s?\d{4}\s?\d{4}|[xX*]{4,8}\s?\d{4})$/,
-      idHint: '12 digits starting 2-9 (or DigiLocker masked Aadhaar format XXXXXXXX1234)',
+      idRegex: /^(?:[2-9]\d{3}\s?\d{4}\s?\d{4}|(?:[xX*]{4}\s?){1,2}\d{4})$/,
+      idHint: '12 digits starting 2-9 (or DigiLocker masked Aadhaar format XXXX XXXX 1234 / XXXXXXXX1234)',
       supportsQr: true,
       supportsMrz: false
     },
@@ -229,12 +229,36 @@ function getSpecForDocument(category, documentType) {
       supportsMrz: false
     },
     'Driving Licence': {
-      reference: 'MoRTH / Sarathi Smart Card Driving Licence Spec',
+      reference: 'MoRTH / Sarathi / DigiLocker Driving Licence Spec',
       requiredFields: ['fullName', 'documentNumber', 'dateOfBirth', 'expiryDate'],
       optionalFields: ['fathersName', 'issueDate', 'address'],
-      headerKeywords: ['driving licen', 'transport', 'motor vehicle', 'sarathi', 'valid till', 'cov'],
-      idRegex: /^[A-Z]{2}[- ]?\d{2}[- ]?(?:19|20)\d{2}\d{7}$/,
-      idHint: 'State RTO code + YYYY + 7 digits (e.g. GJ01 20201234567)',
+      headerKeywords: ['driving licen', 'transport', 'motor vehicle', 'sarathi', 'valid till', 'cov', 'digilocker'],
+      idRegex: /^[A-Z]{2}[- ]?\d{2}[- ]?(?:19|20)\d{2}[- ]?\d{7}$/,
+      idHint: 'State RTO code + YYYY + 7 digits (e.g. GJ01 20201234567 or MH12-2019-0012345)',
+      supportsQr: true,
+      supportsMrz: false
+    },
+    '10th Marksheet': {
+      reference: 'Secondary Board (10th / SSC) Marks Statement Spec',
+      requiredFields: ['studentName', 'institutionName', 'rollNumber', 'marksGrades'],
+      optionalFields: ['courseDegree', 'registrationNumber', 'subjects', 'passingYear'],
+      headerKeywords: ['mark', 'statement', 'board', 'secondary', 'roll'],
+      supportsQr: true,
+      supportsMrz: false
+    },
+    '12th Marksheet': {
+      reference: 'Higher Secondary (12th / HSC) Marks Statement Spec',
+      requiredFields: ['studentName', 'institutionName', 'rollNumber', 'marksGrades'],
+      optionalFields: ['courseDegree', 'registrationNumber', 'subjects', 'passingYear'],
+      headerKeywords: ['mark', 'statement', 'board', 'senior secondary', 'higher secondary', 'roll'],
+      supportsQr: true,
+      supportsMrz: false
+    },
+    'University Marksheet': {
+      reference: 'University / College Academic Marks Statement Spec',
+      requiredFields: ['studentName', 'institutionName', 'rollNumber', 'marksGrades'],
+      optionalFields: ['courseDegree', 'registrationNumber', 'subjects', 'passingYear'],
+      headerKeywords: ['mark', 'statement', 'university', 'semester', 'roll'],
       supportsQr: true,
       supportsMrz: false
     },
@@ -673,12 +697,17 @@ export function runOfficialFormatValidation({
       score -= 26;
     } else if (documentType === 'Aadhaar Card') {
       const digitsOnly = cleanId.replace(/\s+/g, '');
-      const verhoeffOk = verifyVerhoeff(digitsOnly);
-      checkNotes.push(
-        verhoeffOk
-          ? '12-digit Aadhaar format & Verhoeff check passed.'
-          : '12-digit Aadhaar structure matched (UIDAI Verhoeff checksum advisory: synthetic/test ID pattern).'
-      );
+      const isMasked = /^[xX*]{4,8}\d{4}$/.test(digitsOnly);
+      if (isMasked) {
+        checkNotes.push('Masked DigiLocker Aadhaar format matched.');
+      } else {
+        const verhoeffOk = verifyVerhoeff(digitsOnly);
+        checkNotes.push(
+          verhoeffOk
+            ? '12-digit Aadhaar format & Verhoeff check passed.'
+            : '12-digit Aadhaar structure matched (UIDAI Verhoeff checksum advisory: synthetic/test ID pattern).'
+        );
+      }
     }
   }
 
@@ -735,7 +764,10 @@ export function runOfficialFormatValidation({
     score -= 16;
   }
 
-  if (Array.isArray(ocrLines) && ocrLines.length >= 3 && (documentType === 'Aadhaar Card' || documentType === 'PAN Card')) {
+  const isDigiLockerFormat = /\b(?:digilocker|verified by digilocker|powered by digilocker|digitally signed|pan verification record|meripehchaan|national academic depository)\b/i.test(
+    extractedText
+  );
+  if (!isDigiLockerFormat && Array.isArray(ocrLines) && ocrLines.length >= 3 && (documentType === 'Aadhaar Card' || documentType === 'PAN Card')) {
     const idDigitsRe = documentType === 'Aadhaar Card' ? /\b\d{4}\s?\d{4}\s?\d{4}\b/ : /\b[A-Z]{5}\d{4}[A-Z]\b/;
     const headerIdx = ocrLines.findIndex((l) => spec.headerKeywords.some((kw) => String(l.text || '').toLowerCase().includes(kw)));
     const idIdx = ocrLines.findIndex((l) => idDigitsRe.test(String(l.text || '')));

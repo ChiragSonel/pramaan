@@ -39,7 +39,9 @@ export async function extractDocumentTextWithMetrics(filePath, mimeType, backFil
       quality: res.quality || null,
       visualFeatures: res.visualFeatures || null,
       forensics: res.forensics || null,
-      attempts: res.attempts || []
+      attempts: res.attempts || [],
+      enhancedImageBase64: res.enhancedImageBase64 || null,
+      enhancedImageMimeType: res.enhancedImageMimeType || null
     };
   } catch (err) {
     console.warn('[Text Extraction Warning]:', err?.message || err);
@@ -246,7 +248,9 @@ async function processDocumentScreening(documentId, actorUserId) {
     rawOcrConfidence,
     visualFeatures: ocrResult.visualFeatures || {},
     forensics: ocrResult.forensics || {},
-    documentTypeHint: docRow.doc_type_hint || ''
+    documentTypeHint: docRow.doc_type_hint || '',
+    enhancedImageBase64: ocrResult.enhancedImageBase64 || null,
+    enhancedImageMimeType: ocrResult.enhancedImageMimeType || null
   });
   const effectiveDocType = metadataResult.documentType || docRow.doc_type;
 
@@ -331,13 +335,23 @@ async function processDocumentScreening(documentId, actorUserId) {
     });
   }
 
-  if (
+  const isUnreadable = !extractedText || extractedText.trim().length < 20 || (rawOcrConfidence !== null && rawOcrConfidence < 45);
+  if (isUnreadable) {
+    evaluation.status = 'review';
+    evaluation.confidenceScore = Math.min(evaluation.confidenceScore, 40);
+    if (!evaluation.findings.some((f) => f.issue.toLowerCase().includes('better image') || f.issue.toLowerCase().includes('unreadable'))) {
+      evaluation.findings.push({
+        issue: 'Document image is unreadable or severely degraded — a clearer, well-lit, unblurred image is required for reliable verification.',
+        severity: 'high'
+      });
+    }
+  } else if (
     rawOcrConfidence !== null &&
     rawOcrConfidence < 55 &&
     !evaluation.findings.some((f) => f.issue.toLowerCase().includes('ocr') || f.issue.toLowerCase().includes('unreadable'))
   ) {
     evaluation.findings.push({
-      issue: `Low OCR scan clarity (${rawOcrConfidence}%) — manual verification recommended`,
+      issue: `Low OCR scan clarity (${rawOcrConfidence}%) — manual verification or a clearer upload recommended`,
       severity: 'high'
     });
     evaluation.confidenceScore = Math.min(evaluation.confidenceScore, 68);
@@ -354,9 +368,11 @@ async function processDocumentScreening(documentId, actorUserId) {
   }
 
   // Clean clear screening summary separating format validation from mock DB match
-  evaluation.summary = `${formatValidation.summary} Mock DB Check: ${mockMatch.existenceStatus}${
-    mockMatch.existenceStatus === 'RECORD FOUND' ? ` (${mockMatch.detailStatus})` : ''
-  }.`;
+  evaluation.summary = isUnreadable
+    ? `Image unreadable or severely blurred (OCR ${rawOcrConfidence ?? 0}%) — please upload a clearer, well-lit photo or scan. Mock DB Check: ${mockMatch.existenceStatus}.`
+    : `${formatValidation.summary} Mock DB Check: ${mockMatch.existenceStatus}${
+        mockMatch.existenceStatus === 'RECORD FOUND' ? ` (${mockMatch.detailStatus})` : ''
+      }.`;
 
   const screenedAt = new Date().toISOString();
   const existing = db.prepare('SELECT id FROM screening_results WHERE document_id = ?').get(documentId);

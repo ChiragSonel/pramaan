@@ -21,10 +21,10 @@ const CATEGORY_MAP = new Set([
 const PLACEHOLDER_VALUES = new Set(['-', '--', 'n/a', 'na', 'none', 'null', 'not detected', 'unknown']);
 
 const KNOWN_STOP_LABEL_PATTERN =
-  /^(?:full\s+name|name|student\s+name|employee\s+name|father(?:'s)?\s+name|mother(?:'s)?\s+name|s\/o|d\/o|w\/o|c\/o|dob|date\s+of\s+birth|gender|sex|document\s+n(?:o|umber)|id\s+n(?:o|umber)|aadhaar|pan|passport|address|issue\s+date|expiry\s+date|valid|roll\s+n(?:o|umber)|registration\s+n(?:o|umber)|institution|course|degree|marks|percentage|passing\s+year|invoice|seller|buyer|total|tax|account|bank|ifsc|opening|closing|basic|gross|net|designation|pay\s+period|phone|mobile|email|signature|नाम|पिता\s+का\s+नाम|पता|जन्म\s+तिथि)\b/i;
+  /^(?:full\s+name|name|student\s+name|candidate(?:'s)?\s+name|employee\s+name|father(?:'s)?\s+name|mother(?:'s)?\s+name|s\/o|d\/o|w\/o|c\/o|s\/d\/w\s*of|dob|date\s+of\s+birth|gender|sex|document\s+n(?:o|umber)|id\s+n(?:o|umber)|aadhaar|pan|permanent\s+account\s+number|passport|address|issue\s+date|expiry\s+date|valid|roll\s+n(?:o|umber)|registration\s+n(?:o|umber)|institution|course|degree|marks|percentage|passing\s+year|invoice|seller|buyer|total|tax|account|bank|ifsc|opening|closing|basic|gross|net|designation|pay\s+period|phone|mobile|email|signature|verified\s+by\s+digilocker|digitally\s+signed|powered\s+by|digilocker|disclaimer|नाम|पिता\s+का\s+नाम|पता|जन्म\s+तिथि)\b/i;
 
 const ADDRESS_STOP_LABEL_PATTERN =
-  /^(?:full\s+name|name|student\s+name|employee\s+name|dob|date\s+of\s+birth|gender|sex|document\s+n(?:o|umber)|id\s+n(?:o|umber)|aadhaar|pan|passport|issue\s+date|expiry\s+date|valid|roll\s+n(?:o|umber)|registration\s+n(?:o|umber)|institution|course|degree|marks|percentage|passing\s+year|invoice|seller|buyer|total|tax|account|bank|ifsc|opening|closing|basic|gross|net|designation|pay\s+period|phone|mobile|email|signature|powered\s+by|नाम|पता|जन्म\s+तिथि)\b/i;
+  /^(?:full\s+name|name|student\s+name|candidate(?:'s)?\s+name|employee\s+name|dob|date\s+of\s+birth|gender|sex|document\s+n(?:o|umber)|id\s+n(?:o|umber)|aadhaar|pan|permanent\s+account\s+number|passport|issue\s+date|expiry\s+date|valid|roll\s+n(?:o|umber)|registration\s+n(?:o|umber)|institution|course|degree|marks|percentage|passing\s+year|invoice|seller|buyer|total|tax|account|bank|ifsc|opening|closing|basic|gross|net|designation|pay\s+period|phone|mobile|email|signature|powered\s+by|verified\s+by\s+digilocker|digitally\s+signed|generated\s+on|download\s+date|digilocker|disclaimer|नाम|पता|जन्म\s+तिथि)\b/i;
 
 /**
  * Masks sensitive bank account digits while keeping the trailing 4 characters visible.
@@ -103,15 +103,70 @@ function buildField(key, label, result, sourceSide = null) {
 }
 
 /**
+ * Normalizes bilingual/OCR-noisy label fragments (e.g. "पिता का नाम । Father's Name | बन",
+ * "LegaI Name", "/ame") into a canonical label string for structural matching.
+ */
+function normalizeLabelCandidate(raw = '') {
+  let s = String(raw || '').trim();
+  // Strip trailing pipe noise on bilingual headers (e.g. "Father's Name | बन")
+  s = s.replace(/\s*[|।]\s*[^:|।]{1,12}$/i, '').trim();
+  // Take trailing segment after bilingual separator ("नाम / Name", "पिता का नाम । Father's Name")
+  if (/[\/।|]/.test(s)) {
+    const parts = s.split(/[\/।|]/).map((p) => p.trim()).filter(Boolean);
+    if (parts.length > 0) {
+      s = parts[parts.length - 1];
+    }
+  }
+  // Fix common OCR uppercase-I / lowercase-l confusion inside label words (e.g. "LegaI" -> "Legal")
+  s = s.replace(/([a-z])I(?=\b|\s|[:\-–—])/g, '$1l');
+  return s.replace(/\s*[:\-–—]+$/, '').trim();
+}
+
+function matchesLabelToken(raw, bareLabelRegex, labels) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return false;
+  if (bareLabelRegex.test(trimmed)) return true;
+
+  const norm = normalizeLabelCandidate(trimmed);
+  if (norm && bareLabelRegex.test(norm)) return true;
+
+  // Handle 1-char clipped label immediately after "/" (e.g. "/ame" -> "Name")
+  if (trimmed.includes('/') && norm && norm.length >= 3) {
+    const normLower = norm.toLowerCase();
+    return labels.some((lbl) => lbl.length >= 4 && lbl.toLowerCase().slice(1) === normLower);
+  }
+  return false;
+}
+
+function cleanNextLineCandidate(raw = '') {
+  let s = String(raw || '').trim();
+  if (!s) return null;
+  // Strip embedded trailing bilingual stop-labels (e.g. "NARENDRA SONEL f  F/Father's Name   26032026")
+  s = s.replace(/\s+(?:[A-Za-z]{1,2}\s+)?[A-Za-z]{0,4}\/(?:father(?:'s)?\s*name|mother(?:'s)?\s*name|date\s*of\s*birth|signature).*$/i, '').trim();
+  if (/\s{2,}/.test(s)) {
+    const segs = s.split(/\s{2,}/);
+    const kept = [segs[0]];
+    for (let k = 1; k < segs.length; k++) {
+      if (segs[k].includes(':') || KNOWN_STOP_LABEL_PATTERN.test(segs[k]) || /^\d{6,}$/.test(segs[k].trim())) break;
+      kept.push(segs[k]);
+    }
+    s = kept.join(' ');
+  }
+  return cleanValue(s);
+}
+
+/**
  * Spatial label-value extractor leveraging bounding-box cells, horizontal alignment,
  * and single-column stacking to avoid mixing adjacent columns.
  */
 function extractSpatialLabeledField(ocrLines, textLines, labels, options = {}) {
   const { allowNextLine = true, valueValidator = null } = options;
   const labelPattern = labels.map(escapeRegex).join('|');
-  const inlineRegex = new RegExp(`^(?:${labelPattern})\\s*(?:[:\\-–—]|is)\\s*(.+)$`, 'i');
-  const bareLabelRegex = new RegExp(`^(?:${labelPattern})\\s*[:\\-–—]?$`, 'i');
-  const midLineRegex = new RegExp(`(?:^|[|\\t]|\\s{3,})(?:${labelPattern})\\s*[:\\-–—]\\s*([^|\\n]+)`, 'i');
+  // Allow optional short bilingual prefix before "/" (e.g. "/Name", "f/Father's Name", "नाम / Name")
+  const bilingualPrefix = '(?:[A-Za-z\\u0900-\\u097F.\\s]{0,20}\\/\\s*)?';
+  const inlineRegex = new RegExp(`^${bilingualPrefix}(?:${labelPattern})\\s*(?:[:\\-–—]|is)\\s*(.+)$`, 'i');
+  const bareLabelRegex = new RegExp(`^${bilingualPrefix}(?:${labelPattern})\\s*[:\\-–—]?$`, 'i');
+  const midLineRegex = new RegExp(`(?:^|[|\\t]|\\s{3,})${bilingualPrefix}(?:${labelPattern})\\s*[:\\-–—]\\s*([^|\\n]+)`, 'i');
 
   if (Array.isArray(ocrLines) && ocrLines.length > 0) {
     // Pass 1A: Prefer explicit "Label: Value" / "Label - Value" across all rows first
@@ -122,7 +177,8 @@ function extractSpatialLabeledField(ocrLines, textLines, labels, options = {}) {
       const cells = Array.isArray(line.cells) ? line.cells : [];
 
       for (const cell of cells) {
-        const cellInline = String(cell.text || '').trim().match(inlineRegex);
+        const cellNorm = String(cell.text || '').replace(/([a-z])I(?=\b|\s|[:\-–—])/g, '$1l').trim();
+        const cellInline = cellNorm.match(inlineRegex);
         if (cellInline) {
           const candidate = cleanValue(cellInline[1]);
           if (candidate && (!valueValidator || valueValidator(candidate))) {
@@ -131,7 +187,8 @@ function extractSpatialLabeledField(ocrLines, textLines, labels, options = {}) {
         }
       }
 
-      const inlineMatch = lineText.match(inlineRegex) || lineText.match(midLineRegex);
+      const lineNorm = lineText.replace(/([a-z])I(?=\b|\s|[:\-–—])/g, '$1l');
+      const inlineMatch = lineNorm.match(inlineRegex) || lineNorm.match(midLineRegex);
       if (inlineMatch) {
         let candidate = cleanValue(inlineMatch[1]);
         if (candidate && /\s{3,}[A-Za-z\u0900-\u097F]/.test(candidate)) {
@@ -163,10 +220,16 @@ function extractSpatialLabeledField(ocrLines, textLines, labels, options = {}) {
           // Skip if previous word sits right next to it with normal word spacing (inside a heading/sentence)
           const labelBox = cells[c].box || [0, 0, 0, 0];
           const prevBox = c > 0 ? cells[c - 1].box || [0, 0, 0, 0] : null;
+          const nextBox = c + 1 < cells.length ? cells[c + 1].box || [0, 0, 0, 0] : null;
+          const hasWideColumnGapToNext =
+            nextBox && nextBox[0] - labelBox[2] >= Math.max(18, (labelBox[3] - labelBox[1]) * 0.85);
           const isTightAfterPrev =
-            prevBox && prevTxt && labelBox[0] - prevBox[2] <= Math.max(12, (labelBox[3] - labelBox[1]) * 0.75);
+            prevBox &&
+            prevTxt &&
+            !hasWideColumnGapToNext &&
+            labelBox[0] - prevBox[2] <= Math.max(12, (labelBox[3] - labelBox[1]) * 0.75);
 
-          if (!isTightAfterPrev && bareLabelRegex.test(cellTxt) && c + 1 < cells.length) {
+          if (!isTightAfterPrev && matchesLabelToken(cellTxt, bareLabelRegex, labels) && c + 1 < cells.length) {
             const valParts = [];
             const valConfs = [];
             let prevX2 = labelBox[2];
@@ -190,14 +253,14 @@ function extractSpatialLabeledField(ocrLines, textLines, labels, options = {}) {
         }
       }
 
-      if (allowNextLine && bareLabelRegex.test(lineText) && i + 1 < ocrLines.length) {
+      if (allowNextLine && matchesLabelToken(lineText, bareLabelRegex, labels) && i + 1 < ocrLines.length) {
         const nextLine = ocrLines[i + 1];
         if (nextLine.page === line.page) {
           const lBox = line.box || [0, 0, 500, 20];
           const nBox = nextLine.box || [0, 0, 500, 20];
           const verticalGap = nBox[1] - lBox[3];
           const horizOverlap = Math.min(lBox[2] + 180, nBox[2]) - Math.max(lBox[0] - 40, nBox[0]);
-          const nextCandidate = cleanValue(nextLine.text);
+          const nextCandidate = cleanNextLineCandidate(nextLine.text);
           if (
             nextCandidate &&
             !nextCandidate.includes(':') &&
@@ -218,7 +281,7 @@ function extractSpatialLabeledField(ocrLines, textLines, labels, options = {}) {
 
   // Pass 2: Plain line text fallback
   for (let i = 0; i < textLines.length; i++) {
-    const line = textLines[i];
+    const line = textLines[i].replace(/([a-z])I(?=\b|\s|[:\-–—])/g, '$1l');
     const inlineMatch = line.match(inlineRegex) || line.match(midLineRegex);
     if (inlineMatch) {
       let candidate = cleanValue(inlineMatch[1]);
@@ -230,8 +293,8 @@ function extractSpatialLabeledField(ocrLines, textLines, labels, options = {}) {
       }
     }
 
-    if (allowNextLine && bareLabelRegex.test(line) && i + 1 < textLines.length) {
-      const nextCandidate = cleanValue(textLines[i + 1]);
+    if (allowNextLine && matchesLabelToken(textLines[i], bareLabelRegex, labels) && i + 1 < textLines.length) {
+      const nextCandidate = cleanNextLineCandidate(textLines[i + 1]);
       if (nextCandidate && !nextCandidate.includes(':') && (!valueValidator || valueValidator(nextCandidate))) {
         return { value: nextCandidate, confidence: 0.80 };
       }
@@ -456,10 +519,18 @@ function extractUnlabeledIdName(ocrLines, textLines, documentType) {
   }
 
   const boilerplateRe =
-    /\b(government|india|govt|unique|identification|authority|uidai|aadhaar|aadhar|mera|pehchan|income|tax|department|permanent|account|number|card|male|female|transgender|dob|birth|issued|download|address|enrolment|enrollment|vid|help|gov|org|election|commission|driving|licence|license|republic)\b/i;
+    /\b(government|india|govt|unique|identification|authority|uidai|aadhaar|aadhar|mera|pehchan|income|tax|department|permanent|account|number|card|male|female|transgender|dob|birth|issued|download|address|enrolment|enrollment|vid|help|gov|org|election|commission|driving|licence|license|republic|father|mother|guardian|husband|wife|son|daughter|signature|sign|name|date|gender|sex)\b/i;
 
-  if (anchorIdx > 0) {
-    for (let i = anchorIdx - 1; i >= Math.max(0, anchorIdx - 4); i--) {
+  // If a Father/Guardian label appears above the DOB/Gender anchor, look above the guardian line first
+  // so an unlabeled cardholder name is never confused with a guardian name.
+  const guardianLabelIdx = lines.findIndex(
+    (l, idx) => idx > 0 && idx < anchorIdx && /(?:father(?:'s)?\s*name|mother(?:'s)?\s*name|guardian\s*name|पिता\s*का\s*नाम)/i.test(l.text)
+  );
+  const searchAnchors = guardianLabelIdx > 0 ? [guardianLabelIdx, anchorIdx] : [anchorIdx];
+
+  for (const anchor of searchAnchors) {
+    if (anchor <= 0) continue;
+    for (let i = anchor - 1; i >= Math.max(0, anchor - 4); i--) {
       let raw = lines[i].text.trim();
       if (!raw) continue;
       if (/[\u0900-\u097F]/.test(raw) && /[A-Za-z]{2,}/.test(raw)) {
@@ -468,7 +539,7 @@ function extractUnlabeledIdName(ocrLines, textLines, documentType) {
       }
       const cleaned = cleanValue(raw);
       if (!cleaned || cleaned.length < 3 || cleaned.length > 50) continue;
-      if (/\d|:/.test(cleaned) || boilerplateRe.test(cleaned)) continue;
+      if (/\d|:/.test(cleaned) || boilerplateRe.test(cleaned) || !isValidPersonName(cleaned)) continue;
       if (!/^[A-Za-z][A-Za-z.'\s]{2,48}$/.test(cleaned)) continue;
 
       const words = cleaned.split(/\s+/).filter(Boolean);
@@ -492,28 +563,93 @@ function normalizeDateToken(result) {
   return { ...result, value: m[1] };
 }
 
+const ADDRESS_OR_NON_NAME_RE =
+  /\b(?:road|rd|street|st|lane|nagar|colony|sector|phase|block|plot|flat|house|floor|district|dist|tehsil|taluka|village|post|pin|pincode|state|india|pradesh|maharashtra|karnataka|gujarat|delhi|mumbai|pune|indore|bengaluru|bangalore|chennai|kolkata|hyderabad|address)\b/i;
+
+function dedupeRepeatedPhrase(val) {
+  const cleaned = cleanValue(val);
+  if (!cleaned) return null;
+  const words = cleaned.split(/\s+/);
+  if (words.length >= 2 && words.length % 2 === 0) {
+    const mid = words.length / 2;
+    const first = words.slice(0, mid).join(' ');
+    const second = words.slice(mid).join(' ');
+    if (first.toLowerCase() === second.toLowerCase()) {
+      return first;
+    }
+  }
+  return cleaned;
+}
+
+function isValidPersonName(val) {
+  const cleaned = cleanValue(val);
+  if (!cleaned || cleaned.length < 2 || cleaned.length > 60) return false;
+  if (/\d|[:@]/.test(cleaned)) return false;
+  if (ADDRESS_OR_NON_NAME_RE.test(cleaned)) return false;
+  return /[A-Za-z\u0900-\u097F]{2,}/.test(cleaned);
+}
+
+function extractGuardianName(ocrLines, textLines, text) {
+  const labeled = extractSpatialLabeledField(
+    ocrLines,
+    textLines,
+    ["father's name", 'father name', "mother's name", 'mother name', 'guardian name', 'पिता का नाम', 'माता का नाम'],
+    { valueValidator: isValidPersonName }
+  );
+  if (labeled.value) return { ...labeled, value: dedupeRepeatedPhrase(labeled.value) };
+
+  // Extract S/O, D/O, W/O, C/O, S/D/W/O, S/D/W of, Son/Daughter/Wife of name before any comma or house number
+  const relMatch = extractFirstRegex(
+    text,
+    /(?:^|[\s:;])(?:s\/d\/w\/o|s\/d\/w\s*of|s\/w\/d\s*of|son\/daughter\/wife\s+of|s\/o|d\/o|w\/o|c\/o)\s*[:\-–—.]?\s*([A-Za-z\u0900-\u097F][A-Za-z\u0900-\u097F.\s']{1,42}?)(?=,|\s+\d|\r?\n|$)/im,
+    1,
+    ocrLines,
+    0.84
+  );
+  if (relMatch.value && isValidPersonName(relMatch.value)) {
+    return { value: dedupeRepeatedPhrase(relMatch.value), confidence: relMatch.confidence };
+  }
+  return { value: null, confidence: null };
+}
+
+function extractPinCode(addressResult, text, ocrLines) {
+  if (addressResult?.value) {
+    const m = String(addressResult.value).match(/\b([1-9]\d{5})\b/);
+    if (m) {
+      return { value: m[1], confidence: addressResult.confidence ?? 0.85, sourceSide: addressResult.sourceSide };
+    }
+  }
+  const explicitPin = extractFirstRegex(
+    text,
+    /(?:pin\s*(?:code)?|pincode|postal\s*code)\s*[:\-–—]?\s*([1-9]\d{5})\b/i,
+    1,
+    ocrLines,
+    0.86
+  );
+  if (explicitPin.value) return explicitPin;
+
+  const dashPin = extractFirstRegex(text, /[,–—-]\s*([1-9]\d{5})\b/, 1, ocrLines, 0.82);
+  if (dashPin.value) return dashPin;
+  return { value: null, confidence: null };
+}
+
 function extractIdentityFields(text, textLines, ocrLines, documentType) {
-  let fullName = extractSpatialLabeledField(ocrLines, textLines, [
-    'full name',
-    'name',
-    'holder name',
-    'cardholder name'
-  ]);
+  let fullName = extractSpatialLabeledField(
+    ocrLines,
+    textLines,
+    ['full name', 'name', 'holder name', 'cardholder name'],
+    { valueValidator: isValidPersonName }
+  );
   if (!fullName.value) {
-    fullName = extractSpatialLabeledField(ocrLines, textLines, ['नाम']);
+    fullName = extractSpatialLabeledField(ocrLines, textLines, ['नाम'], { valueValidator: isValidPersonName });
   }
   if (!fullName.value) {
     fullName = extractUnlabeledIdName(ocrLines, textLines, documentType);
   }
-  const fathersName = extractSpatialLabeledField(ocrLines, textLines, [
-    "father's name",
-    'father name',
-    's/o',
-    'd/o',
-    'w/o',
-    'c/o',
-    'पिता का नाम'
-  ]);
+  if (fullName.value) {
+    fullName = { ...fullName, value: dedupeRepeatedPhrase(fullName.value) };
+  }
+  const fathersName = extractGuardianName(ocrLines, textLines, text);
   let dob = extractDateByLabels(
     ocrLines,
     textLines,
@@ -553,14 +689,20 @@ function extractIdentityFields(text, textLines, ocrLines, documentType) {
     'id no',
     'aadhaar number',
     'aadhaar no',
+    'masked aadhaar',
+    'permanent account number (pan)',
+    'permanent account number',
     'pan number',
     'pan no',
     'pan',
     'passport number',
     'passport no',
+    'dl number',
     'dl no',
     'licence number',
+    'licence no',
     'license number',
+    'license no',
     'पहचान संख्या'
   ]);
   if (!docNumber.value && documentType === 'Aadhaar Card') {
@@ -570,6 +712,9 @@ function extractIdentityFields(text, textLines, ocrLines, documentType) {
     if (!docNumber.value) {
       docNumber = extractFirstRegex(textWithoutVid, /\b((?:[xX*]{4}\s?){1,2}\d{4})\b/, 1, ocrLines, 0.85);
     }
+    if (!docNumber.value) {
+      docNumber = extractFirstRegex(textWithoutVid, /\b(\d{4}\s?\d{4}\s?\d{4})\b/, 1, ocrLines, 0.80);
+    }
   } else if (!docNumber.value && documentType === 'PAN Card') {
     docNumber = extractFirstRegex(text, /\b([A-Z]{5}\d{4}[A-Z])\b/, 1, ocrLines, 0.88);
   } else if (!docNumber.value && documentType === 'Passport') {
@@ -577,7 +722,27 @@ function extractIdentityFields(text, textLines, ocrLines, documentType) {
   } else if (!docNumber.value && documentType === 'Voter ID') {
     docNumber = extractFirstRegex(text, /\b([A-Z]{3}\d{7})\b/, 1, ocrLines, 0.86);
   } else if (!docNumber.value && documentType === 'Driving Licence') {
-    docNumber = extractFirstRegex(text, /\b([A-Z]{2}[- ]?\d{2}[- ]?(?:19|20)\d{2}\d{7})\b/, 1, ocrLines, 0.85);
+    docNumber = extractFirstRegex(text, /\b([A-Z]{2}[- ]?\d{2}[- ]?(?:19|20)\d{2}[- ]?\d{7})\b/, 1, ocrLines, 0.85);
+  }
+
+  // Passport TD3 MRZ fallback extraction when printed lines are blurred
+  if (documentType === 'Passport') {
+    const compactLines = textLines.map((l) => l.replace(/\s+/g, '').toUpperCase());
+    const l2 = compactLines.find((l) => /^[A-Z0-9<]{9}\d[A-Z]{3}\d{7}[MF<]\d{7}/.test(l));
+    if (l2) {
+      if (!docNumber.value) {
+        const mrzPassNo = l2.slice(0, 9).replace(/<+$/, '');
+        if (mrzPassNo) docNumber = { value: mrzPassNo, confidence: 0.85 };
+      }
+      if (!dob.value && /^\d{6}$/.test(l2.slice(13, 19))) {
+        const yy = Number(l2.slice(13, 15));
+        const yyyy = yy <= 26 ? 2000 + yy : 1900 + yy;
+        dob = { value: `${l2.slice(17, 19)}/${l2.slice(15, 17)}/${yyyy}`, confidence: 0.84 };
+      }
+      if (!gender.value && (l2[20] === 'M' || l2[20] === 'F')) {
+        gender = { value: l2[20] === 'M' ? 'Male' : 'Female', confidence: 0.84 };
+      }
+    }
   }
 
   // Passport TD3 MRZ fallback extraction when printed lines are blurred
@@ -601,6 +766,7 @@ function extractIdentityFields(text, textLines, ocrLines, documentType) {
   }
 
   const address = extractMultilineAddress(ocrLines, textLines);
+  const pinCode = extractPinCode(address, text, ocrLines);
   const issueDate = normalizeDateToken(
     extractDateByLabels(
       ocrLines,
@@ -622,11 +788,12 @@ function extractIdentityFields(text, textLines, ocrLines, documentType) {
 
   const fields = [
     buildField('fullName', 'Full Name', fullName),
-    ...(fathersName.value ? [buildField('fathersName', "Father's Name", fathersName)] : []),
+    ...(fathersName.value ? [buildField('fathersName', "Father's / Guardian Name", fathersName)] : []),
     buildField('dateOfBirth', 'Date of Birth', dob),
     buildField('gender', 'Gender', gender),
     buildField('documentNumber', 'Document Number', docNumber),
     buildField('address', 'Address', address),
+    ...(pinCode.value || address.value ? [buildField('pinCode', 'PIN Code', pinCode)] : []),
     buildField('issueDate', 'Issue Date', issueDate),
     buildField('expiryDate', 'Expiry Date', expiryDate)
   ];
@@ -636,6 +803,8 @@ function extractIdentityFields(text, textLines, ocrLines, documentType) {
 function extractEducationalFields(text, textLines, ocrLines) {
   let studentName = extractSpatialLabeledField(ocrLines, textLines, [
     'student name',
+    "candidate's name",
+    'candidates name',
     'candidate name',
     'name of student',
     'name of candidate',
@@ -694,7 +863,6 @@ function extractEducationalFields(text, textLines, ocrLines) {
     'degree',
     'program',
     'programme',
-    'examination',
     'stream'
   ]);
   if (!course.value) {
@@ -714,6 +882,15 @@ function extractEducationalFields(text, textLines, ocrLines) {
       ocrLines,
       0.85
     );
+  }
+  if (!course.value) {
+    const examCourse = extractSpatialLabeledField(ocrLines, textLines, ['examination']);
+    if (
+      examCourse.value &&
+      !/^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[\s\-–—]+(?:19|20)\d{2}$/i.test(examCourse.value)
+    ) {
+      course = examCourse;
+    }
   }
 
   let rollNumber = extractSpatialLabeledField(ocrLines, textLines, ['roll number', 'roll no', 'seat no', 'seat number']);
@@ -831,8 +1008,11 @@ function extractEducationalFields(text, textLines, ocrLines) {
     );
   }
 
+  const guardianName = extractGuardianName(ocrLines, textLines, text);
+
   return [
     buildField('studentName', 'Student Name', studentName),
+    ...(guardianName.value ? [buildField('fathersName', "Father's / Guardian Name", guardianName)] : []),
     buildField('institutionName', 'Institution Name', institutionName),
     buildField('courseDegree', 'Course / Degree', course),
     buildField('rollNumber', 'Roll Number', rollNumber),
@@ -1064,6 +1244,7 @@ function extractBusinessFields(text, textLines, ocrLines) {
   ]);
   const expiryDate = extractDateByLabels(ocrLines, textLines, text, ['expiry date', 'valid till', 'renewal date', 'valid upto']);
   const address = extractMultilineAddress(ocrLines, textLines);
+  const pinCode = extractPinCode(address, text, ocrLines);
 
   return [
     buildField('entityName', 'Company / Entity Name', entityName),
@@ -1072,28 +1253,19 @@ function extractBusinessFields(text, textLines, ocrLines) {
     buildField('issuingAuthority', 'Issuing Authority', authority),
     buildField('issueDate', 'Issue Date', issueDate),
     buildField('expiryDate', 'Expiry Date', expiryDate),
-    buildField('registeredAddress', 'Registered Address', address)
+    buildField('registeredAddress', 'Registered Address', address),
+    ...(pinCode.value ? [buildField('pinCode', 'PIN Code', pinCode)] : [])
   ];
 }
 
 function extractGovernmentCertificateFields(text, textLines, ocrLines) {
-  const fullName = extractSpatialLabeledField(ocrLines, textLines, [
-    'applicant name',
-    'child name',
-    'name of child',
-    'beneficiary name',
-    'full name',
-    'name'
-  ]);
-  const parentName = extractSpatialLabeledField(ocrLines, textLines, [
-    "father's name",
-    'father name',
-    "mother's name",
-    'parent name',
-    's/o',
-    'd/o',
-    'w/o'
-  ]);
+  const fullName = extractSpatialLabeledField(
+    ocrLines,
+    textLines,
+    ['applicant name', 'child name', 'name of child', 'beneficiary name', 'full name', 'name'],
+    { valueValidator: isValidPersonName }
+  );
+  const parentName = extractGuardianName(ocrLines, textLines, text);
   const certificateNumber = extractSpatialLabeledField(ocrLines, textLines, [
     'certificate number',
     'certificate no',
@@ -1117,6 +1289,7 @@ function extractGovernmentCertificateFields(text, textLines, ocrLines) {
     extractDateByLabels(ocrLines, textLines, text, ['valid upto', 'valid till', 'expiry date'])
   );
   const address = extractMultilineAddress(ocrLines, textLines);
+  const pinCode = extractPinCode(address, text, ocrLines);
   const dob = normalizeDateToken(
     extractDateByLabels(ocrLines, textLines, text, ['date of birth', 'dob'])
   );
@@ -1129,12 +1302,14 @@ function extractGovernmentCertificateFields(text, textLines, ocrLines) {
     buildField('issuingAuthority', 'Issuing Authority', authority),
     buildField('issueDate', 'Issue Date', issueDate),
     ...(validUpto.value ? [buildField('expiryDate', 'Valid Until', validUpto)] : []),
-    buildField('address', 'Address', address)
+    buildField('address', 'Address', address),
+    ...(pinCode.value ? [buildField('pinCode', 'PIN Code', pinCode)] : [])
   ];
 }
 
 function extractTransportFields(text, textLines, ocrLines) {
   const ownerName = extractSpatialLabeledField(ocrLines, textLines, [
+    "owner's name",
     'owner name',
     'registered owner',
     'insured name',
@@ -1142,6 +1317,8 @@ function extractTransportFields(text, textLines, ocrLines) {
     'name'
   ]);
   let docNumber = extractSpatialLabeledField(ocrLines, textLines, [
+    'regn. no',
+    'regn no',
     'registration no',
     'registration number',
     'reg no',
@@ -1160,10 +1337,10 @@ function extractTransportFields(text, textLines, ocrLines) {
   const engineNo = extractSpatialLabeledField(ocrLines, textLines, ['engine no', 'engine number']);
   const authority = extractSpatialLabeledField(ocrLines, textLines, ['registering authority', 'rto', 'insurer', 'testing centre', 'issuing authority']);
   const issueDate = normalizeDateToken(
-    extractDateByLabels(ocrLines, textLines, text, ['registration date', 'reg date', 'issue date', 'valid from', 'test date'])
+    extractDateByLabels(ocrLines, textLines, text, ['regn. date', 'regn date', 'registration date', 'reg date', 'issue date', 'valid from', 'test date'])
   );
   const expiryDate = normalizeDateToken(
-    extractDateByLabels(ocrLines, textLines, text, ['valid upto', 'valid till', 'reg validity', 'expiry date'])
+    extractDateByLabels(ocrLines, textLines, text, ['reg. validity', 'reg validity', 'valid upto', 'valid till', 'expiry date'])
   );
 
   return [
@@ -1543,41 +1720,57 @@ function verifyValueInSource(value, sourceText) {
   return matched.length / tokens.length >= 0.6;
 }
 
-async function extractWithGemini(text, originalName, rawOcrConfidence) {
+async function extractWithGemini(
+  text,
+  originalName,
+  rawOcrConfidence,
+  { enhancedImageBase64 = null, enhancedImageMimeType = null } = {}
+) {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (!apiKey || !hasUsableTextDensity(text)) return null;
+  if (!apiKey || (!hasUsableTextDensity(text) && !enhancedImageBase64)) return null;
 
   const model = (process.env.GEMINI_MODEL || 'gemini-2.0-flash').trim();
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   const prompt = [
-    'You are a strict document classification and metadata extraction engine.',
+    'You are a strict document classification and structured metadata extraction engine.',
     `Original Filename: ${originalName}`,
     'Instructions:',
-    '1. Identify category from: Identity, Educational, Financial, Business, Legal, General, Unknown.',
-    '2. Identify the specific document_type (e.g., Aadhaar Card, PAN Card, Passport, Driving Licence, Mark Sheet, Degree Certificate, Transcript, Bank Statement, Invoice / Receipt, Salary Slip, Company Registration Certificate, Business Licence, Legal Contract, Affidavit, Legal Notice, Letter, Application / Form, General Document, Unknown Document).',
-    '3. Extract relevant structured fields for THAT document type from the OCR text ONLY.',
-    '4. CRITICAL: If a field is missing from the OCR text, set "value": null and "confidence": null. NEVER invent or guess missing names, dates, numbers, or amounts.',
-    '5. If this is a Bank Statement, mask all but the last 4 characters of Account Number (e.g. XXXXXXXX1234).',
+    '1. Identify category from: Identity, Educational, Financial, Business, Legal, Government Certificate, Transport, General, Unknown.',
+    '2. Identify the specific document_type (e.g., Aadhaar Card, PAN Card, Passport, Voter ID, Driving Licence, 10th Marksheet, 12th Marksheet, University Marksheet, Degree Certificate, Bank Statement, Invoice / Receipt, Salary Slip, GST Registration Certificate, Vehicle RC, Birth Certificate, Unknown Document).',
+    '3. Distinguish fields strictly using document structure, layout, and nearby labels (never assign an address to fullName, never mix guardian name with address, and separate 6-digit PIN code).',
+    '4. CRITICAL: If a field is missing, obscured, or unreadable in both the image and OCR text, set "value": null, "confidence": null, and "uncertain": true. NEVER invent or guess missing names, dates, or numbers.',
+    '5. If a field is only partially legible or uncertain, set "uncertain": true and reflect low confidence (< 0.65).',
+    '6. If this is a Bank Statement, mask all but the last 4 characters of Account Number (e.g. XXXXXXXX1234).',
     '',
     'Respond with STRICT JSON ONLY matching this schema:',
     '{',
-    '  "category": "<Identity|Educational|Financial|Business|Legal|General|Unknown>",',
+    '  "category": "<Identity|Educational|Financial|Business|Legal|Government Certificate|Transport|General|Unknown>",',
     '  "document_type": "<string>",',
     '  "fields": [',
-    '    { "key": "<camelCase>", "label": "<Human Label>", "value": "<string or null>", "confidence": <float 0.0-1.0 or null> }',
+    '    { "key": "<camelCase>", "label": "<Human Label>", "value": "<string or null>", "confidence": <float 0.0-1.0 or null>, "uncertain": <boolean> }',
     '  ]',
     '}',
     '',
     'OCR Extracted Text:',
-    text.slice(0, 12000)
+    text ? text.slice(0, 12000) : '[NO USABLE OCR TEXT]'
   ].join('\n');
+
+  const parts = [{ text: prompt }];
+  if (enhancedImageBase64 && enhancedImageMimeType) {
+    parts.push({
+      inlineData: {
+        mimeType: enhancedImageMimeType,
+        data: enhancedImageBase64
+      }
+    });
+  }
 
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
+      contents: [{ parts }],
       generationConfig: {
         temperature: 0.05,
         responseMimeType: 'application/json'
@@ -1585,7 +1778,11 @@ async function extractWithGemini(text, originalName, rawOcrConfidence) {
     })
   });
 
-  if (!response.ok) return null;
+  if (!response.ok) {
+    const bodyText = await response.text().catch(() => '');
+    console.warn(`[Gemini Metadata HTTP ${response.status}]: Check GEMINI_API_KEY in backend/.env. Continuing with local OCR pipeline. ${bodyText.slice(0, 140)}`);
+    return null;
+  }
   const data = await response.json();
   const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
   const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
@@ -1604,29 +1801,45 @@ async function extractWithGemini(text, originalName, rawOcrConfidence) {
             String(f.key || f.label).toLowerCase().includes('account') &&
             String(f.key || f.label).toLowerCase().includes('number');
 
-          if (val && !isBankAcct && !verifyValueInSource(val, text)) {
-            val = null;
-          } else if (val && isBankAcct) {
+          let corroboratedByOcr = true;
+          if (val && isBankAcct) {
             const digitsOnly = val.replace(/[^A-Za-z0-9]/g, '');
             const last4 = digitsOnly.slice(-4);
-            if (!last4 || !text.includes(last4)) {
-              val = null;
-            } else {
-              val = maskAccountNumber(val);
+            if (!last4 || (text && !text.includes(last4))) {
+              corroboratedByOcr = false;
             }
+            val = maskAccountNumber(val);
+          } else if (val) {
+            corroboratedByOcr = verifyValueInSource(val, text);
           }
 
-          const rawConf = f.confidence ?? ocrConfidence / 100;
-          const normConf = toNormalizedConf(rawConf, ocrConfidence / 100);
+          // Never treat uncorroborated AI-only readings as verified high-confidence values
+          if (val && !corroboratedByOcr && !enhancedImageBase64) {
+            val = null;
+          }
+
+          const rawConf = f.confidence ?? (corroboratedByOcr ? ocrConfidence / 100 : 0.55);
+          let normConf = toNormalizedConf(rawConf, 0.55);
+          if (!corroboratedByOcr || f.uncertain) {
+            normConf = Math.min(normConf, 0.58);
+          } else {
+            normConf = Math.min(normConf, 0.82);
+          }
+
           const key = String(f.key || f.label).replace(/[^a-zA-Z0-9_]+/g, '_');
-          return buildField(key, String(f.label).trim(), { value: val, confidence: val ? normConf : null });
+          const built = buildField(key, String(f.label).trim(), { value: val, confidence: val ? normConf : null });
+          return {
+            ...built,
+            aiGenerated: true,
+            verifiedByOcr: Boolean(val && corroboratedByOcr)
+          };
         })
     : [];
 
   return {
     category,
     documentType,
-    classificationConfidence: 90,
+    classificationConfidence: category === 'Unknown' ? 35 : 84,
     extractionConfidence: ocrConfidence,
     ocrQuality: ocrConfidence >= 80 ? 'Clear' : ocrConfidence >= 55 ? 'Moderate' : 'Low / Unclear',
     fields,
@@ -1646,7 +1859,9 @@ export async function extractDocumentMetadata({
   rawOcrConfidence = null,
   visualFeatures = {},
   forensics = {},
-  documentTypeHint = ''
+  documentTypeHint = '',
+  enhancedImageBase64 = null,
+  enhancedImageMimeType = null
 }) {
   const det = extractDeterministicMetadata({
     text: extractedText,
@@ -1660,22 +1875,53 @@ export async function extractDocumentMetadata({
     documentTypeHint
   });
 
-  // Only invoke Gemini enrichment when text is usable AND deterministic extraction found sparse fields
+  // Invoke Gemini enrichment only when configured AND deterministic extraction is incomplete/uncertain
   const detectedCount = det.fields.filter((f) => f.value).length;
-  if ((process.env.GEMINI_API_KEY || '').trim() && detectedCount < 2) {
+  const needsAiHelp =
+    det.classificationStatus !== 'IDENTIFIED' ||
+    detectedCount < 2 ||
+    (rawOcrConfidence !== null && rawOcrConfidence < 70);
+
+  if ((process.env.GEMINI_API_KEY || '').trim() && needsAiHelp) {
     try {
-      const aiResult = await extractWithGemini(extractedText, originalName, rawOcrConfidence);
-      if (aiResult && aiResult.fields.length > detectedCount) {
+      const aiResult = await extractWithGemini(extractedText, originalName, rawOcrConfidence, {
+        enhancedImageBase64,
+        enhancedImageMimeType
+      });
+      if (aiResult) {
+        // Preserve all deterministic OCR-verified fields; only fill missing gaps from Gemini
+        const mergedFields = det.fields.map((df) => {
+          if (df.value) return df;
+          const aiMatch = aiResult.fields.find((af) => af.key === df.key && af.value);
+          return aiMatch || df;
+        });
+        for (const af of aiResult.fields) {
+          if (af.value && !mergedFields.some((mf) => mf.key === af.key)) {
+            mergedFields.push(af);
+          }
+        }
+        const resolvedType =
+          det.classificationStatus === 'IDENTIFIED' ? det.documentType : aiResult.documentType || det.documentType;
+        const resolvedCategory =
+          det.classificationStatus === 'IDENTIFIED' ? det.category : aiResult.category || det.category;
+        const resolvedStatus =
+          det.classificationStatus === 'IDENTIFIED'
+            ? 'IDENTIFIED'
+            : resolvedCategory === 'Unknown'
+            ? 'UNKNOWN DOCUMENT'
+            : 'MANUAL REVIEW REQUIRED';
+
         return {
           ...det,
-          ...aiResult,
-          document_category: aiResult.category,
-          document_type: aiResult.documentType,
-          classification_confidence: Number(((aiResult.classificationConfidence || 90) / 100).toFixed(2)),
-          classification_status: aiResult.category === 'Unknown' ? 'UNKNOWN DOCUMENT' : 'IDENTIFIED',
-          front_ocr_text: frontText || extractedText || '',
-          back_ocr_text: backText || '',
-          extracted_fields: buildExtractedFieldsSchema(aiResult.fields)
+          category: resolvedCategory,
+          documentType: resolvedType,
+          document_category: resolvedCategory,
+          document_type: resolvedType,
+          classificationStatus: resolvedStatus,
+          classification_status: resolvedStatus,
+          fields: mergedFields,
+          fieldsMap: buildFieldsMap(mergedFields),
+          extracted_fields: buildExtractedFieldsSchema(mergedFields)
         };
       }
     } catch (err) {
