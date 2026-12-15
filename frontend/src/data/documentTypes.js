@@ -70,5 +70,13 @@ export const DOCUMENT_TYPE_GROUPS = [
       { value: 'Transport Permit', label: 'Transport Permit' },
       { value: 'Other Vehicle Document', label: 'Other Vehicle Document' }
     ]
+  },
+  {
+    group: 'Employment & Forms',
+    options: [
+      { value: 'Resume / CV', label: 'Resume / CV' },
+      { value: 'Experience Letter', label: 'Experience Letter' },
+      { value: 'Application Form', label: 'Application Form' }
+    ]
   }
 ];

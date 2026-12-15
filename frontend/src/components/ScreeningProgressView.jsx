@@ -21,11 +21,11 @@ export default function ScreeningProgressView({
     classificationStatus: 'Pending Classification'
   });
   const [steps, setSteps] = useState([
-    { id: 1, title: '1. Document Uploaded', status: 'completed', time: 'Done' },
-    { id: 2, title: '2. Extracting Text', status: 'in-progress', time: 'Running' },
-    { id: 3, title: '3. Analyzing Document', status: 'pending', time: 'Pending' },
-    { id: 4, title: '4. Checking Requirements', status: 'pending', time: 'Pending' },
-    { id: 5, title: '5. Generating Report', status: 'pending', time: 'Pending' }
+    { id: 1, title: '1. Document Detection & Upload', status: 'completed', time: 'Done' },
+    { id: 2, title: '2. Quality Analysis & Preprocessing', status: 'in-progress', time: 'Running' },
+    { id: 3, title: '3. Multi-Engine OCR & Layout Parsing', status: 'pending', time: 'Pending' },
+    { id: 4, title: '4. Extraction, Validation & Forensics', status: 'pending', time: 'Pending' },
+    { id: 5, title: '5. Final Report & Scoring', status: 'pending', time: 'Pending' }
   ]);
   const completedRef = useRef(false);
 
@@ -69,8 +69,8 @@ export default function ScreeningProgressView({
         const pct = Math.min(90, 35 + tick * 15);
         const stepNum = Math.min(4, 2 + Math.floor(tick / 2));
         setLiveStatusInfo({
-          ocrStatus: stepNum <= 2 ? 'Running OpenCV + OCR...' : 'OCR Text Extracted',
-          classificationStatus: stepNum < 3 ? 'Pending Classification' : 'Classifying & Validating...'
+          ocrStatus: stepNum <= 2 ? 'Analyzing Quality & Preprocessing...' : stepNum === 3 ? 'Running Multi-Engine OCR & Layout...' : 'OCR Text Extracted',
+          classificationStatus: stepNum < 3 ? 'Pending Classification' : 'Classifying, Validating & Checking Integrity...'
         });
         setProgress(pct);
         setCurrentStep(stepNum);

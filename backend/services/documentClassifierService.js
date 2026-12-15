@@ -54,7 +54,14 @@ export const SUPPORTED_DOCUMENT_TYPES = [
   { category: 'Transport', documentType: 'PUC Certificate', label: 'PUC Certificate' },
   { category: 'Transport', documentType: 'Vehicle Fitness Certificate', label: 'Vehicle Fitness Certificate' },
   { category: 'Transport', documentType: 'Transport Permit', label: 'Transport Permit' },
-  { category: 'Transport', documentType: 'Other Vehicle Document', label: 'Other Vehicle Document' }
+  { category: 'Transport', documentType: 'Other Vehicle Document', label: 'Other Vehicle Document' },
+
+  // Employment & Career
+  { category: 'Employment', documentType: 'Resume / CV', label: 'Resume / CV' },
+  { category: 'Employment', documentType: 'Experience Letter', label: 'Experience Letter' },
+
+  // Application Forms
+  { category: 'Forms', documentType: 'Application Form', label: 'Application Form' }
 ];
 
 const TYPE_ALIAS_MAP = {
@@ -109,7 +116,18 @@ const TYPE_ALIAS_MAP = {
   'puc certificate': 'PUC Certificate',
   'vehicle fitness certificate': 'Vehicle Fitness Certificate',
   'transport permit': 'Transport Permit',
-  'other vehicle document': 'Other Vehicle Document'
+  'other vehicle document': 'Other Vehicle Document',
+  resume: 'Resume / CV',
+  cv: 'Resume / CV',
+  'curriculum vitae': 'Resume / CV',
+  'resume / cv': 'Resume / CV',
+  'experience letter': 'Experience Letter',
+  'experience certificate': 'Experience Letter',
+  'relieving letter': 'Experience Letter',
+  'service certificate': 'Experience Letter',
+  'application form': 'Application Form',
+  'registration form': 'Application Form',
+  'admission form': 'Application Form'
 };
 
 export function normalizeCanonicalDocType(raw = '') {
@@ -634,6 +652,43 @@ export function classifyDocumentUniversal({
       score: () => {
         let s = 0;
         if (hasAny(lower, ['road tax', 'tax token', 'hypothecation', 'noc for vehicle', 'form 29', 'form 30', 'toll pass', 'fastag']) && hasAny(lower, ['vehicle', 'rto', 'chassis', 'registration'])) s += 7.0;
+        return s;
+      }
+    },
+
+    // --- EMPLOYMENT & CAREER ---
+    {
+      category: 'Employment',
+      documentType: 'Resume / CV',
+      score: () => {
+        let s = 0;
+        if (hasAny(lower, ['curriculum vitae', 'resume', 'professional summary', 'career objective', 'work experience', 'technical skills', 'key skills'])) s += 6.5;
+        if (countHits(lower, ['experience', 'education', 'skills', 'projects', 'certifications', 'achievements', 'languages', 'github', 'linkedin', 'intern', 'developer', 'engineer']) >= 3) s += 5.5;
+        if (/@/.test(combinedText) && /(?:\+?\d[\d\s\-]{8,14}\d)/.test(combinedText)) s += 2.0;
+        if (hasAny(lower, ['marksheet', 'statement of marks', 'roll no', 'tax invoice', 'relieving letter', 'to whomsoever it may concern'])) s -= 4.0;
+        return s;
+      }
+    },
+    {
+      category: 'Employment',
+      documentType: 'Experience Letter',
+      score: () => {
+        let s = 0;
+        if (hasAny(lower, ['experience letter', 'experience certificate', 'relieving letter', 'service certificate', 'to whomsoever it may concern', 'to whom it may concern'])) s += 7.5;
+        if (countHits(lower, ['this is to certify', 'worked with', 'employed with', 'designation', 'last working day', 'relieved from', 'date of joining', 'tenure', 'hr manager', 'human resources', 'conduct and performance']) >= 2) s += 4.5;
+        if (hasAny(lower, ['bonafide', 'school', 'college', 'degree certificate'])) s -= 3.0;
+        return s;
+      }
+    },
+
+    // --- APPLICATION FORMS ---
+    {
+      category: 'Forms',
+      documentType: 'Application Form',
+      score: () => {
+        let s = 0;
+        if (hasAny(lower, ['application form', 'registration form', 'admission form', 'enrollment form', 'enrolment form', 'job application', 'application no', 'application number'])) s += 7.5;
+        if (countHits(lower, ['applicant name', 'declaration', 'applied for', 'signature of applicant', 'date of birth', 'correspondence address', 'category', 'passport size photo']) >= 2) s += 3.5;
         return s;
       }
     }

@@ -11,7 +11,12 @@ import Tesseract from 'tesseract.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const BACKEND_ROOT = path.join(__dirname, '..');
+const PROJECT_ROOT = path.resolve(BACKEND_ROOT, '..');
 const OCR_SCRIPT = path.join(BACKEND_ROOT, 'ocr', 'ocr_pipeline.py');
+
+// Bounded in-memory OCR cache keyed by SHA-256 of file bytes + options
+const MAX_CACHE_ENTRIES = 24;
+const ocrCache = new Map();
 
 function resolvePythonExecutable() {
   if (process.env.PYTHON_PATH && existsSync(process.env.PYTHON_PATH)) {
@@ -23,7 +28,6 @@ function resolvePythonExecutable() {
   if (existsSync(posixVenv)) return posixVenv;
 
   if (process.platform === 'win32') {
-    // Skip the Microsoft Store App Execution Alias stub which fails with exit code 9009
     const pathEntries = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
     for (const dir of pathEntries) {
       if (dir.toLowerCase().includes('windowsapps')) continue;
@@ -37,65 +41,215 @@ function resolvePythonExecutable() {
   return 'python3';
 }
 
-function runPythonWorker(args, timeoutMs = 90000) {
-  return new Promise((resolve, reject) => {
+/**
+ * Persistent Python OCR Daemon Manager: keeps RapidOCR, OpenCV, and PyMuPDF warm in memory.
+ */
+class PythonOcrDaemon {
+  constructor() {
+    this.proc = null;
+    this.readyPromise = null;
+    this.buffer = '';
+    this.pending = new Map();
+    this.queue = Promise.resolve();
+  }
+
+  _spawn() {
     const pyExe = resolvePythonExecutable();
-    const proc = spawn(pyExe, [OCR_SCRIPT, ...args], {
+    const proc = spawn(pyExe, ['-u', OCR_SCRIPT, '--mode', 'server'], {
       cwd: BACKEND_ROOT,
       windowsHide: true,
       env: {
         ...process.env,
+        PYTHONUNBUFFERED: '1',
         OPENBLAS_NUM_THREADS: '1',
         OMP_NUM_THREADS: '1',
         MKL_NUM_THREADS: '1'
       }
     });
 
-    let stdout = '';
-    let stderr = '';
-    const timer = setTimeout(() => {
-      proc.kill('SIGKILL');
-      reject(new Error(`OCR worker timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+    this.proc = proc;
+    this.buffer = '';
 
-    proc.stdout.on('data', (chunk) => {
-      stdout += chunk.toString('utf8');
-    });
-    proc.stderr.on('data', (chunk) => {
-      stderr += chunk.toString('utf8');
+    this.readyPromise = new Promise((resolve, reject) => {
+      const startTimer = setTimeout(() => {
+        reject(new Error('Persistent Python OCR worker startup timed out'));
+      }, 45000);
+
+      const onData = (chunk) => {
+        this.buffer += chunk.toString('utf8');
+        let nlIdx;
+        while ((nlIdx = this.buffer.indexOf('\n')) !== -1) {
+          const line = this.buffer.slice(0, nlIdx).trim();
+          this.buffer = this.buffer.slice(nlIdx + 1);
+          if (!line || !line.startsWith('{')) continue;
+
+          let msg;
+          try {
+            msg = JSON.parse(line);
+          } catch {
+            continue;
+          }
+
+          if (msg.ready) {
+            clearTimeout(startTimer);
+            resolve(true);
+            continue;
+          }
+
+          if (msg.id && this.pending.has(msg.id)) {
+            const entry = this.pending.get(msg.id);
+            this.pending.delete(msg.id);
+            clearTimeout(entry.timer);
+            if (msg.ok) entry.resolve(msg.result);
+            else entry.reject(new Error(msg.error || 'Python OCR worker error'));
+          }
+        }
+      };
+
+      proc.stdout.on('data', onData);
+      proc.stderr.on('data', () => {
+        // Keep stderr drained so buffer never blocks
+      });
+
+      proc.on('error', (err) => {
+        clearTimeout(startTimer);
+        this._cleanup(err);
+        reject(err);
+      });
+
+      proc.on('close', (code) => {
+        clearTimeout(startTimer);
+        const err = new Error(`Python OCR daemon closed (code ${code})`);
+        this._cleanup(err);
+        reject(err);
+      });
     });
 
-    proc.on('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
+    return this.readyPromise;
+  }
 
-    proc.on('close', (code) => {
-      clearTimeout(timer);
-      if (code !== 0) {
-        return reject(new Error(`OCR worker exited with code ${code}: ${stderr.slice(0, 300)}`));
+  _cleanup(err) {
+    for (const [, entry] of this.pending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+    this.proc = null;
+    this.readyPromise = null;
+  }
+
+  async ensureStarted() {
+    if (this.proc && this.readyPromise) {
+      return this.readyPromise;
+    }
+    return this._spawn();
+  }
+
+  request(payload, timeoutMs = 90000) {
+    // Serialize calls cleanly on the single warm daemon to prevent memory spikes
+    const run = this.queue.then(async () => {
+      await this.ensureStarted();
+      if (!this.proc || !this.proc.stdin.writable) {
+        await this._spawn();
       }
+      const id = crypto.randomUUID();
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pending.delete(id);
+          try {
+            this.proc?.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          this.proc = null;
+          this.readyPromise = null;
+          reject(new Error(`OCR worker timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+
+        this.pending.set(id, { resolve, reject, timer });
+        this.proc.stdin.write(JSON.stringify({ id, ...payload }) + '\n');
+      });
+    });
+
+    this.queue = run.catch(() => {});
+    return run;
+  }
+
+  async shutdown() {
+    if (this.proc) {
       try {
-        // RapidOCR may occasionally write info lines; parse final JSON object line
-        const lines = stdout.trim().split(/\r?\n/);
-        const jsonLine = [...lines].reverse().find((l) => l.trim().startsWith('{'));
-        if (!jsonLine) throw new Error('No JSON output from OCR worker');
-        resolve(JSON.parse(jsonLine));
-      } catch (parseErr) {
-        reject(new Error(`Failed to parse OCR output: ${parseErr.message}`));
+        this.proc.stdin.end();
+        this.proc.kill();
+      } catch {
+        // ignore
       }
-    });
-  });
+      this._cleanup(new Error('Python OCR daemon shut down'));
+    }
+  }
 }
 
-async function recognizeWithTesseract(imagePath, lang = 'eng+hin') {
-  const worker = await Tesseract.createWorker(lang);
-  try {
-    const { data } = await worker.recognize(imagePath, {}, { blocks: true, text: true });
-    return data;
-  } finally {
-    await worker.terminate();
+const pythonDaemon = new PythonOcrDaemon();
+
+/**
+ * Pooled Tesseract.js worker reusing local eng.traineddata / hin.traineddata when available.
+ */
+class TesseractWorkerPool {
+  constructor() {
+    this.workers = new Map();
+    this.queues = new Map();
   }
+
+  async _getWorker(lang = 'eng+hin') {
+    if (this.workers.has(lang)) {
+      return this.workers.get(lang);
+    }
+    const hasLocalEng = existsSync(path.join(PROJECT_ROOT, 'eng.traineddata'));
+    const hasLocalHin = existsSync(path.join(PROJECT_ROOT, 'hin.traineddata'));
+    const canUseLocal =
+      (lang === 'eng' && hasLocalEng) ||
+      (lang === 'hin' && hasLocalHin) ||
+      (lang === 'eng+hin' && hasLocalEng && hasLocalHin);
+
+    const opts = canUseLocal
+      ? { langPath: PROJECT_ROOT, gzip: false, logger: () => {} }
+      : { logger: () => {} };
+
+    const workerPromise = Tesseract.createWorker(lang, 1, opts).catch((err) => {
+      this.workers.delete(lang);
+      throw err;
+    });
+    this.workers.set(lang, workerPromise);
+    return workerPromise;
+  }
+
+  recognize(imagePath, lang = 'eng+hin') {
+    const prev = this.queues.get(lang) || Promise.resolve();
+    const task = prev.then(async () => {
+      const worker = await this._getWorker(lang);
+      const { data } = await worker.recognize(imagePath, {}, { blocks: true, text: true });
+      return data;
+    });
+    this.queues.set(lang, task.catch(() => {}));
+    return task;
+  }
+
+  async shutdown() {
+    for (const [, wp] of this.workers.entries()) {
+      try {
+        const w = await wp;
+        await w.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    this.workers.clear();
+  }
+}
+
+const tesseractPool = new TesseractWorkerPool();
+
+export async function shutdownOcrWorkers() {
+  await Promise.all([pythonDaemon.shutdown(), tesseractPool.shutdown()]);
 }
 
 function normalizeTesseractResult(data, pageNum = 1) {
@@ -143,7 +297,6 @@ function normalizeTesseractResult(data, pageNum = 1) {
     boxes.push(...(cells.length > 0 ? cells : [{ text, confidence: Number(conf.toFixed(4)), box, page: pageNum }]));
   }
 
-  // Fallback if line tree wasn't populated
   if (lines.length === 0 && data?.text) {
     const textLines = String(data.text)
       .split(/\r?\n/)
@@ -198,6 +351,24 @@ function scoreResultReliability(result) {
   );
 }
 
+function computeTokenAgreement(textA = '', textB = '') {
+  const tok = (t) =>
+    new Set(
+      String(t || '')
+        .toLowerCase()
+        .split(/[^a-z0-9\u0900-\u097F]+/)
+        .filter((w) => w.length >= 2)
+    );
+  const a = tok(textA);
+  const b = tok(textB);
+  if (a.size === 0 || b.size === 0) return null;
+  let common = 0;
+  for (const w of a) {
+    if (b.has(w)) common++;
+  }
+  return Number((common / Math.max(1, Math.min(a.size, b.size))).toFixed(2));
+}
+
 function normalizeFullwidthPunctuation(str = '') {
   return String(str || '').replace(/\uFF1A/g, ':').replace(/\uFF1B/g, ';');
 }
@@ -225,10 +396,6 @@ function hasDevanagari(text = '') {
   return /[\u0900-\u097F]/.test(text);
 }
 
-/**
- * Requires real multi-character Devanagari words so stray logo/icon strokes misread by
- * Tesseract (`है`, `कि`, `कण`, `हें`) never pollute pure-English documents.
- */
 function hasGenuineDevanagari(text = '', lines = []) {
   const words = String(text || '').match(/[\u0900-\u097F]{2,}/g) || [];
   const totalChars = words.reduce((acc, w) => acc + w.length, 0);
@@ -242,10 +409,6 @@ function hasGenuineDevanagari(text = '', lines = []) {
   return true;
 }
 
-/**
- * Merges RapidOCR (strong English/numeric/tables) and Tesseract eng+hin (strong Devanagari/Hindi)
- * row-by-row when a document contains genuine bilingual Hindi + English script.
- */
 function mergeBilingualResults(primary, secondary) {
   if (!hasGenuineDevanagari(secondary?.text, secondary?.lines)) return primary;
   if (!primary?.lines?.length) return secondary;
@@ -257,7 +420,6 @@ function mergeBilingualResults(primary, secondary) {
     const pCy = (pLine.box[1] + pLine.box[3]) / 2;
     const pH = Math.max(10, pLine.box[3] - pLine.box[1]);
 
-    // Find matching row in secondary OCR
     let bestMatchIdx = -1;
     let bestYDiff = Infinity;
     for (let i = 0; i < secondary.lines.length; i++) {
@@ -285,12 +447,10 @@ function mergeBilingualResults(primary, secondary) {
           /\b(DOB|MALE|FEMALE|Government|India|Aadhaar|issued|Name|Date|Address|Roll|Card|Bank)\b/i.test(pLine.text);
 
         if (!hasMeaningfulLatin) {
-          // Pure-Hindi row where primary Latin OCR cannot decode Devanagari script
           mergedLines.push(sLine);
           continue;
         }
 
-        // Mixed Hindi + English row: preserve RapidOCR's crisp Latin/dates alongside clean Devanagari words
         const devanagariPart = secHindiWords.join(' ').trim();
         if (devanagariPart.length >= 3) {
           mergedLines.push({
@@ -305,7 +465,6 @@ function mergeBilingualResults(primary, secondary) {
     mergedLines.push(pLine);
   }
 
-  // Append only clean unmatched Hindi lines (suppress short symbol/ASCII gibberish from logos)
   for (let i = 0; i < secondary.lines.length; i++) {
     if (usedSecIndices.has(i)) continue;
     const sLine = secondary.lines[i];
@@ -335,41 +494,160 @@ function mergeBilingualResults(primary, secondary) {
 }
 
 /**
+ * Optional Cloud OCR fallback via Gemini Vision when local engines fail severely on degraded scans.
+ * Never fabricates unreadable text; strictly returns verbatim legible lines.
+ */
+async function tryGeminiVisionOcrFallback(imagePath, mimeType = 'image/png') {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) return null;
+  try {
+    const buf = await fs.readFile(imagePath);
+    if (buf.length === 0 || buf.length > 4 * 1024 * 1024) return null;
+    const model = (process.env.GEMINI_MODEL || 'gemini-2.0-flash').trim();
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              {
+                text: 'Transcribe ONLY the clearly legible text visible in this document image line by line, preserving reading order. Do NOT guess or invent unreadable characters. Return plain text only.'
+              },
+              { inlineData: { mimeType, data: buf.toString('base64') } }
+            ]
+          }
+        ],
+        generationConfig: { temperature: 0.0 }
+      })
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const txt = String(data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+    if (!txt || txt.length < 10) return null;
+    const lines = txt
+      .split(/\r?\n/)
+      .map((t, i) => ({
+        text: t.trim(),
+        confidence: 0.72,
+        box: [0, i * 24, 500, i * 24 + 20],
+        page: 1,
+        cells: []
+      }))
+      .filter((l) => l.text);
+    return {
+      engine: 'gemini_vision_ocr',
+      text: lines.map((l) => l.text).join('\n'),
+      avgConfidence: 0.72,
+      lines,
+      boxes: []
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function computeFileCacheKey(filePath, options) {
+  const buf = await fs.readFile(filePath);
+  const hash = crypto.createHash('sha256').update(buf).digest('hex');
+  return `${hash}:${Boolean(options.skipPreprocess)}:${Boolean(options.enableSecondary)}`;
+}
+
+async function persistEnhancedPreviews(bestImagePaths, enhancedOutputDir, side = 'front') {
+  if (!enhancedOutputDir || !Array.isArray(bestImagePaths) || bestImagePaths.length === 0) {
+    return [];
+  }
+  await fs.mkdir(enhancedOutputDir, { recursive: true });
+  const saved = [];
+  for (const item of bestImagePaths) {
+    try {
+      const page = Number(item.page || 1);
+      const filename = `enhanced_${side}_p${page}.png`;
+      const destPath = path.join(enhancedOutputDir, filename);
+      await fs.copyFile(item.path, destPath);
+      saved.push({ page, side, path: destPath, filename });
+    } catch {
+      // ignore non-fatal preview copy error
+    }
+  }
+  return saved;
+}
+
+/**
  * Runs full OpenCV + RapidOCR + Secondary Tesseract OCR pipeline on an uploaded PDF or image.
  * Always preserves the original file on disk untouched.
  */
 export async function runEnhancedOcr(filePath, mimeType, options = {}) {
-  const { skipPreprocess = false, enableSecondary = true } = options;
+  const {
+    skipPreprocess = false,
+    enableSecondary = true,
+    enableCloudFallback = false,
+    enhancedOutputDir = null,
+    side = 'front',
+    forceReprocess = false
+  } = options;
   const resolvedFilePath = path.resolve(filePath);
+
+  let cacheKey = null;
+  try {
+    if (!forceReprocess) {
+      cacheKey = await computeFileCacheKey(resolvedFilePath, { skipPreprocess, enableSecondary });
+      if (ocrCache.has(cacheKey)) {
+        const cached = ocrCache.get(cacheKey);
+        // Move to most-recently-used position
+        ocrCache.delete(cacheKey);
+        ocrCache.set(cacheKey, cached);
+        const restoredPreviews = [];
+        if (enhancedOutputDir && Array.isArray(cached._previewBuffers)) {
+          await fs.mkdir(enhancedOutputDir, { recursive: true });
+          for (const pb of cached._previewBuffers) {
+            const filename = `enhanced_${side}_p${pb.page}.png`;
+            const destPath = path.join(enhancedOutputDir, filename);
+            await fs.writeFile(destPath, pb.buffer);
+            restoredPreviews.push({ page: pb.page, side, path: destPath, filename });
+          }
+        }
+        const { _previewBuffers, ...publicCached } = cached;
+        return {
+          ...publicCached,
+          cacheHit: true,
+          enhancedPreviewFiles: restoredPreviews
+        };
+      }
+    }
+  } catch {
+    cacheKey = null;
+  }
+
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pramaan-ocr-'));
+  const tStart = Date.now();
 
   try {
-    const pyArgs = ['--mode', 'ocr', '--input', resolvedFilePath, '--temp-dir', tempDir];
-    if (skipPreprocess) pyArgs.push('--skip-preproc');
-
     let primaryResult = null;
     try {
-      primaryResult = await runPythonWorker(pyArgs);
+      primaryResult = await pythonDaemon.request({
+        mode: 'ocr',
+        input: resolvedFilePath,
+        tempDir,
+        skipPreproc: Boolean(skipPreprocess)
+      });
     } catch (pyErr) {
       console.warn('[Python OCR Fallback Warning]:', pyErr?.message || pyErr);
     }
 
     if (primaryResult && primaryResult.ok) {
-      const hasWeakLine = (primaryResult.boxes || []).some((b) => Number(b.confidence) < 0.78);
+      const hasWeakLine = (primaryResult.boxes || []).some((b) => Number(b.confidence) < 0.74);
       const wordCount = (primaryResult.text || '').split(/\s+/).filter(Boolean).length;
       const needsSecondary =
         enableSecondary &&
+        primaryResult.documentDetection?.isReadableDocument !== false &&
         Array.isArray(primaryResult.bestImagePaths) &&
         primaryResult.bestImagePaths.length > 0 &&
         (Boolean(primaryResult.hasUndecodedRegions) ||
-          Number(primaryResult.avgConfidence || 0) < 0.90 ||
+          Number(primaryResult.avgConfidence || 0) < 0.86 ||
           hasWeakLine ||
-          wordCount < 15 ||
-          (primaryResult.quality &&
-            (primaryResult.quality.isBlurry ||
-              primaryResult.quality.hasShadows ||
-              primaryResult.quality.isLowLight ||
-              primaryResult.quality.isOverexposed)));
+          wordCount < 12);
 
       let finalResult = {
         engine: primaryResult.engine || (primaryResult.isPdf ? 'pymupdf_rapidocr' : 'paddleocr_rapidocr'),
@@ -380,10 +658,19 @@ export async function runEnhancedOcr(filePath, mimeType, options = {}) {
         boxes: primaryResult.boxes || [],
         pageCount: primaryResult.pageCount || 1,
         quality: primaryResult.quality || null,
+        documentDetection: primaryResult.documentDetection || null,
+        layout: primaryResult.layout || null,
+        appliedTechniques: primaryResult.appliedTechniques || [],
+        originalOcrText: primaryResult.originalOcrText || primaryResult.text || '',
+        recoveredTokensCount: Number(primaryResult.recoveredTokensCount || 0),
+        uncertainTokens: primaryResult.uncertainTokens || [],
         visualFeatures: primaryResult.visualFeatures || null,
         forensics: primaryResult.forensics || null,
         attempts: primaryResult.attempts || primaryResult.pages || []
       };
+
+      let engineAgreement = null;
+      const primaryEngineName = finalResult.engine;
 
       if (needsSecondary) {
         const secLines = [];
@@ -392,7 +679,7 @@ export async function runEnhancedOcr(filePath, mimeType, options = {}) {
 
         for (const item of primaryResult.bestImagePaths) {
           try {
-            const data = await recognizeWithTesseract(item.path, 'eng+hin');
+            const data = await tesseractPool.recognize(item.path, 'eng+hin');
             const norm = normalizeTesseractResult(data, item.page || 1);
             secLines.push(...norm.lines);
             secBoxes.push(...norm.boxes);
@@ -413,6 +700,7 @@ export async function runEnhancedOcr(filePath, mimeType, options = {}) {
             boxes: secBoxes
           };
 
+          engineAgreement = computeTokenAgreement(finalResult.text, secondaryResult.text);
           const primaryScore = scoreResultReliability(finalResult);
           const secondaryScore = scoreResultReliability(secondaryResult);
           finalResult.attempts = [
@@ -441,43 +729,107 @@ export async function runEnhancedOcr(filePath, mimeType, options = {}) {
         }
       }
 
-      finalResult = normalizeResultPunctuation(finalResult);
-      const ocrConfidencePct = Math.max(10, Math.min(99, Math.round(Number(finalResult.avgConfidence || 0) * 100)));
-
-      // Capture the preprocessed enhanced image in memory only when Gemini is configured
-      let enhancedImageBase64 = null;
-      let enhancedImageMimeType = null;
-      if ((process.env.GEMINI_API_KEY || '').trim()) {
-        const enhancedPath = primaryResult.bestImagePaths?.[0]?.path || null;
-        const candidatePath = enhancedPath || (mimeType === 'image/jpeg' || mimeType === 'image/png' ? resolvedFilePath : null);
-        if (candidatePath) {
-          try {
-            const buf = await fs.readFile(candidatePath);
-            if (buf.length > 0 && buf.length <= 4 * 1024 * 1024) {
-              enhancedImageBase64 = buf.toString('base64');
-              enhancedImageMimeType = enhancedPath ? 'image/png' : mimeType;
+      // Optional Cloud OCR fallback only if local OCR remains severely degraded on a readable image
+      if (
+        enableCloudFallback &&
+        Number(finalResult.avgConfidence || 0) < 0.50 &&
+        (finalResult.text || '').split(/\s+/).filter(Boolean).length < 6 &&
+        primaryResult.bestImagePaths?.[0]?.path
+      ) {
+        const cloudRes = await tryGeminiVisionOcrFallback(primaryResult.bestImagePaths[0].path, 'image/png');
+        if (cloudRes) {
+          const cloudScore = scoreResultReliability(cloudRes);
+          finalResult.attempts = [
+            ...(Array.isArray(finalResult.attempts) ? finalResult.attempts : []),
+            {
+              engine: cloudRes.engine,
+              variant: 'cloud_vision_fallback',
+              avgConfidence: cloudRes.avgConfidence,
+              reliability: cloudScore,
+              chars: cloudRes.text.length
             }
-          } catch {
-            // Non-fatal: continue without image attachment
+          ];
+          if (cloudScore > scoreResultReliability(finalResult) + 5) {
+            finalResult = { ...finalResult, ...cloudRes };
           }
         }
       }
 
-      return {
+      finalResult = normalizeResultPunctuation(finalResult);
+      const ocrConfidencePct = Math.max(10, Math.min(99, Math.round(Number(finalResult.avgConfidence || 0) * 100)));
+
+      // Persist enhanced preview files when requested
+      const enhancedPreviewFiles = await persistEnhancedPreviews(
+        primaryResult.bestImagePaths,
+        enhancedOutputDir,
+        side
+      );
+
+      // Prepare cacheable preview buffers
+      const previewBuffers = [];
+      for (const item of primaryResult.bestImagePaths || []) {
+        try {
+          const b = await fs.readFile(item.path);
+          if (b.length > 0 && b.length <= 2.5 * 1024 * 1024) {
+            previewBuffers.push({ page: Number(item.page || 1), buffer: b });
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // Capture enhanced image in memory for Gemini enrichment if configured
+      let enhancedImageBase64 = null;
+      let enhancedImageMimeType = null;
+      if ((process.env.GEMINI_API_KEY || '').trim()) {
+        const firstBuf = previewBuffers[0]?.buffer;
+        if (firstBuf) {
+          enhancedImageBase64 = firstBuf.toString('base64');
+          enhancedImageMimeType = 'image/png';
+        }
+      }
+
+      const payloadOut = {
         text: finalResult.text.trim(),
+        originalOcrText: (finalResult.originalOcrText || finalResult.text).trim(),
         ocrConfidence: ocrConfidencePct,
         pageCount: finalResult.pageCount || 1,
+        processingMs: primaryResult.processingMs || Date.now() - tStart,
         engineUsed: finalResult.engine,
         variantUsed: finalResult.variant || null,
+        appliedTechniques: finalResult.appliedTechniques || [],
+        recoveredTokensCount: finalResult.recoveredTokensCount || 0,
+        uncertainTokens: finalResult.uncertainTokens || [],
+        engineComparison: {
+          primaryEngine: primaryEngineName,
+          selectedEngine: finalResult.engine,
+          enginesAttempted: Array.from(new Set((finalResult.attempts || []).map((a) => a.engine).filter(Boolean))),
+          multiEngineAgreement: engineAgreement
+        },
         lines: finalResult.lines || [],
         boxes: finalResult.boxes || [],
+        documentDetection: finalResult.documentDetection || null,
         quality: finalResult.quality || null,
+        layout: finalResult.layout || null,
         visualFeatures: finalResult.visualFeatures || null,
         forensics: finalResult.forensics || null,
         attempts: finalResult.attempts || [],
         enhancedImageBase64,
-        enhancedImageMimeType
+        enhancedImageMimeType,
+        cacheHit: false,
+        enhancedPreviewFiles
       };
+
+      if (cacheKey) {
+        if (ocrCache.size >= MAX_CACHE_ENTRIES) {
+          const oldestKey = ocrCache.keys().next().value;
+          if (oldestKey) ocrCache.delete(oldestKey);
+        }
+        const { enhancedPreviewFiles: _omit, ...cacheable } = payloadOut;
+        ocrCache.set(cacheKey, { ...cacheable, _previewBuffers: previewBuffers });
+      }
+
+      return payloadOut;
     }
 
     // Legacy fallback if Python runtime unavailable
@@ -489,10 +841,15 @@ export async function runEnhancedOcr(filePath, mimeType, options = {}) {
         const text = (data?.text || '').trim();
         return {
           text,
+          originalOcrText: text,
           ocrConfidence: text.length > 30 ? 92 : 25,
           pageCount: data?.total || 1,
+          processingMs: Date.now() - tStart,
           engineUsed: 'pdf_parse_fallback',
           variantUsed: 'pdf_text',
+          appliedTechniques: [],
+          recoveredTokensCount: 0,
+          uncertainTokens: [],
           lines: text.split(/\r?\n/).filter(Boolean).map((t, i) => ({
             text: t.trim(),
             confidence: 0.92,
@@ -502,7 +859,9 @@ export async function runEnhancedOcr(filePath, mimeType, options = {}) {
           })),
           boxes: [],
           quality: null,
-          attempts: []
+          layout: null,
+          attempts: [],
+          enhancedPreviewFiles: []
         };
       } finally {
         await parser.destroy?.();
@@ -510,31 +869,45 @@ export async function runEnhancedOcr(filePath, mimeType, options = {}) {
     }
 
     if (mimeType === 'image/jpeg' || mimeType === 'image/png') {
-      const data = await recognizeWithTesseract(filePath, 'eng+hin');
+      const data = await tesseractPool.recognize(filePath, 'eng+hin');
       const norm = normalizeTesseractResult(data, 1);
       return {
         text: norm.text.trim(),
+        originalOcrText: norm.text.trim(),
         ocrConfidence: Math.max(10, Math.min(99, Math.round(norm.avgConfidence * 100))),
         pageCount: 1,
+        processingMs: Date.now() - tStart,
         engineUsed: 'tesseract_fallback',
         variantUsed: 'raw_image',
+        appliedTechniques: [],
+        recoveredTokensCount: 0,
+        uncertainTokens: [],
         lines: norm.lines,
         boxes: norm.boxes,
         quality: null,
-        attempts: []
+        layout: null,
+        attempts: [],
+        enhancedPreviewFiles: []
       };
     }
 
     return {
       text: '',
+      originalOcrText: '',
       ocrConfidence: 15,
       pageCount: 1,
+      processingMs: Date.now() - tStart,
       engineUsed: 'none',
       variantUsed: null,
+      appliedTechniques: [],
+      recoveredTokensCount: 0,
+      uncertainTokens: [],
       lines: [],
       boxes: [],
       quality: null,
-      attempts: []
+      layout: null,
+      attempts: [],
+      enhancedPreviewFiles: []
     };
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
@@ -548,16 +921,12 @@ export async function renderPdfPagePreview(pdfPath, pageNum = 1) {
   const resolvedPdfPath = path.resolve(pdfPath);
   const tempOut = path.join(os.tmpdir(), `pramaan-pdf-prev-${crypto.randomUUID()}.png`);
   try {
-    const meta = await runPythonWorker([
-      '--mode',
-      'pdf_page',
-      '--input',
-      resolvedPdfPath,
-      '--page',
-      String(Math.max(1, Number(pageNum) || 1)),
-      '--output',
-      tempOut
-    ]);
+    const meta = await pythonDaemon.request({
+      mode: 'pdf_page',
+      input: resolvedPdfPath,
+      page: Math.max(1, Number(pageNum) || 1),
+      output: tempOut
+    });
     const buffer = await fs.readFile(tempOut);
     return {
       buffer,
@@ -577,7 +946,11 @@ export async function renderPdfPagePreview(pdfPath, pageNum = 1) {
 export async function mergeFilesIntoPdf(inputPaths, outputPath) {
   const resolvedInputs = (inputPaths || []).map((p) => path.resolve(p));
   const resolvedOut = path.resolve(outputPath);
-  return runPythonWorker(['--mode', 'merge_pdf', '--output', resolvedOut, '--inputs', ...resolvedInputs]);
+  return pythonDaemon.request({
+    mode: 'merge_pdf',
+    output: resolvedOut,
+    inputs: resolvedInputs
+  });
 }
 
 function tagSideItems(items = [], side = 'front', pageOffset = 0) {
@@ -601,22 +974,57 @@ function mergeForensics(frontForensics, backForensics) {
     ? { ...fQr, sourceSide: 'front' }
     : fQr;
 
-  const fTamp = frontForensics?.tampering || { riskLevel: 'low', score: 95, signals: [] };
-  const bTamp = backForensics?.tampering || { riskLevel: 'low', score: 95, signals: [] };
+  const fTamp = frontForensics?.tampering || { riskLevel: 'low', score: 95, signals: [], suspiciousRegions: [] };
+  const bTamp = backForensics?.tampering || { riskLevel: 'low', score: 95, signals: [], suspiciousRegions: [] };
   const minScore = backForensics ? Math.min(Number(fTamp.score ?? 95), Number(bTamp.score ?? 95)) : Number(fTamp.score ?? 95);
   const riskLevel = minScore <= 55 ? 'high' : minScore <= 78 ? 'medium' : 'low';
   const signals = Array.from(new Set([...(fTamp.signals || []), ...(bTamp.signals || [])]));
+  const suspiciousRegions = [
+    ...(fTamp.suspiciousRegions || []).map((r) => ({ ...r, side: 'front' })),
+    ...(bTamp.suspiciousRegions || []).map((r) => ({ ...r, side: 'back' }))
+  ];
 
   return {
     qr: mergedQr,
-    tampering: { riskLevel, score: minScore, signals },
+    tampering: {
+      riskLevel,
+      score: minScore,
+      signals,
+      suspiciousRegions,
+      authenticityNote:
+        signals.length === 0
+          ? fTamp.authenticityNote ||
+            'No visual manipulation indicators detected. Note: absence of detected tamper signals does not guarantee document authenticity.'
+          : `${suspiciousRegions.length} suspicious region(s) flagged for manual review. Original image preserved.`
+    },
     pdfMetadata: frontForensics?.pdfMetadata || backForensics?.pdfMetadata || null
+  };
+}
+
+function mergeLayouts(frontLayout, backLayout) {
+  if (!frontLayout && !backLayout) return null;
+  if (!backLayout) return frontLayout;
+  if (!frontLayout) return backLayout;
+  return {
+    columnCount: Math.max(frontLayout.columnCount || 1, backLayout.columnCount || 1),
+    headings: [...(frontLayout.headings || []), ...(backLayout.headings || [])].slice(0, 20),
+    subheadings: [...(frontLayout.subheadings || []), ...(backLayout.subheadings || [])].slice(0, 24),
+    headers: [...(frontLayout.headers || []), ...(backLayout.headers || [])].slice(0, 10),
+    footers: [...(frontLayout.footers || []), ...(backLayout.footers || [])].slice(0, 10),
+    paragraphsCount: (frontLayout.paragraphsCount || 0) + (backLayout.paragraphsCount || 0),
+    tables: [...(frontLayout.tables || []), ...(backLayout.tables || [])].slice(0, 15),
+    keyValuePairs: [...(frontLayout.keyValuePairs || []), ...(backLayout.keyValuePairs || [])].slice(0, 45),
+    checkboxes: [...(frontLayout.checkboxes || []), ...(backLayout.checkboxes || [])].slice(0, 30),
+    textStyle:
+      frontLayout.textStyle === 'handwritten_suspected' || backLayout.textStyle === 'handwritten_suspected'
+        ? 'handwritten_suspected'
+        : 'printed'
   };
 }
 
 /**
  * Processes Front (and optional Back) files independently via runEnhancedOcr,
- * preserving side-level text, lines, visual features, and forensics for combined classification.
+ * preserving side-level text, lines, visual features, layout, and forensics.
  */
 export async function runDualSideOcr({
   frontPath,
@@ -625,7 +1033,7 @@ export async function runDualSideOcr({
   backMimeType = null,
   options = {}
 }) {
-  const frontOcr = await runEnhancedOcr(frontPath, frontMimeType, options);
+  const frontOcr = await runEnhancedOcr(frontPath, frontMimeType, { ...options, side: 'front' });
   const frontLines = tagSideItems(frontOcr.lines, 'front', 0);
   const frontBoxes = tagSideItems(frontOcr.boxes, 'front', 0);
 
@@ -645,7 +1053,7 @@ export async function runDualSideOcr({
     };
   }
 
-  const backOcr = await runEnhancedOcr(backPath, backMimeType, options);
+  const backOcr = await runEnhancedOcr(backPath, backMimeType, { ...options, side: 'back' });
   const frontPages = Math.max(1, Number(frontOcr.pageCount || 1));
   const backLines = tagSideItems(backOcr.lines, 'back', frontPages);
   const backBoxes = tagSideItems(backOcr.boxes, 'back', frontPages);
@@ -663,26 +1071,39 @@ export async function runDualSideOcr({
 
   return {
     text: combinedText,
+    originalOcrText: [frontOcr.originalOcrText, backOcr.originalOcrText].filter(Boolean).join('\n'),
     frontOcrText: frontOcr.text || '',
     backOcrText: backOcr.text || '',
     ocrConfidence: Math.max(10, Math.min(99, combinedConf || frontOcr.ocrConfidence || 15)),
     pageCount: frontPages + Math.max(1, Number(backOcr.pageCount || 1)),
+    processingMs: (frontOcr.processingMs || 0) + (backOcr.processingMs || 0),
     engineUsed:
       frontOcr.engineUsed === backOcr.engineUsed
         ? frontOcr.engineUsed
         : `${frontOcr.engineUsed}+${backOcr.engineUsed}`,
     variantUsed: [frontOcr.variantUsed, backOcr.variantUsed].filter(Boolean).join(' | ') || null,
+    appliedTechniques: Array.from(new Set([...(frontOcr.appliedTechniques || []), ...(backOcr.appliedTechniques || [])])),
+    recoveredTokensCount: (frontOcr.recoveredTokensCount || 0) + (backOcr.recoveredTokensCount || 0),
+    uncertainTokens: [...(frontOcr.uncertainTokens || []), ...(backOcr.uncertainTokens || [])].slice(0, 30),
+    engineComparison: frontOcr.engineComparison || backOcr.engineComparison || null,
     lines: [...frontLines, ...backLines],
     boxes: [...frontBoxes, ...backBoxes],
     frontLines,
     backLines,
+    documentDetection: frontOcr.documentDetection || backOcr.documentDetection || null,
     quality: {
+      ...(frontOcr.quality || {}),
       front: frontOcr.quality || null,
       back: backOcr.quality || null,
+      qualityScore: Math.min(
+        Number(frontOcr.quality?.qualityScore ?? 100),
+        Number(backOcr.quality?.qualityScore ?? 100)
+      ),
       isBlurry: Boolean(frontOcr.quality?.isBlurry || backOcr.quality?.isBlurry),
       isLowLight: Boolean(frontOcr.quality?.isLowLight || backOcr.quality?.isLowLight),
       hasShadows: Boolean(frontOcr.quality?.hasShadows || backOcr.quality?.hasShadows)
     },
+    layout: mergeLayouts(frontOcr.layout, backOcr.layout),
     visualFeatures: {
       front: frontOcr.visualFeatures || null,
       back: backOcr.visualFeatures || null
@@ -691,6 +1112,10 @@ export async function runDualSideOcr({
     attempts: [
       ...(frontOcr.attempts || []).map((a) => ({ ...a, side: 'front' })),
       ...(backOcr.attempts || []).map((a) => ({ ...a, side: 'back' }))
+    ],
+    enhancedPreviewFiles: [
+      ...(frontOcr.enhancedPreviewFiles || []),
+      ...(backOcr.enhancedPreviewFiles || [])
     ],
     enhancedImageBase64: frontOcr.enhancedImageBase64 || backOcr.enhancedImageBase64 || null,
     enhancedImageMimeType: frontOcr.enhancedImageMimeType || backOcr.enhancedImageMimeType || null

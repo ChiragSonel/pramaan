@@ -522,6 +522,51 @@ export async function previewDocumentPage(req, res, next) {
   }
 }
 
+export async function previewEnhancedDocumentPage(req, res, next) {
+  try {
+    const docRow = db.prepare('SELECT * FROM documents WHERE id = ?').get(req.params.id);
+    if (!docRow) {
+      throw new AppError('Document not found', 404, 'DOCUMENT_NOT_FOUND');
+    }
+    if (!isPrivileged(req.user) && docRow.owner_id !== req.user.id) {
+      throw new AppError('You do not have permission to view this document', 403, 'FORBIDDEN');
+    }
+
+    const requestedSide = String(req.query.side || '').toLowerCase();
+    const requestedPage = Math.max(1, Number(req.query.page || 1) || 1);
+    const hasBack = Boolean(docRow.back_stored_name);
+
+    const side = hasBack
+      ? requestedSide === 'back' || (requestedSide !== 'front' && requestedPage >= 2)
+        ? 'back'
+        : 'front'
+      : 'front';
+    const localPage = hasBack && side === 'back' ? 1 : requestedPage;
+
+    const previewPath = path.join(UPLOADS_ROOT, '_previews', docRow.id, `enhanced_${side}_p${localPage}.png`);
+    const exists = await fs
+      .access(previewPath)
+      .then(() => true)
+      .catch(() => false);
+
+    if (exists) {
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Content-Disposition', 'inline');
+      res.setHeader('X-Page-Number', String(requestedPage));
+      res.setHeader('X-Total-Pages', hasBack ? '2' : '1');
+      res.setHeader('X-Side', side);
+      res.setHeader('X-Enhanced', 'true');
+      return res.sendFile(previewPath);
+    }
+
+    // Fallback to original preview if enhanced image is not available (e.g. legacy record or native PDF)
+    res.setHeader('X-Enhanced', 'false');
+    return previewDocumentPage(req, res, next);
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function deleteDocument(req, res, next) {
   try {
     const docRow = db.prepare('SELECT * FROM documents WHERE id = ?').get(req.params.id);
@@ -537,6 +582,7 @@ export async function deleteDocument(req, res, next) {
     if (docRow.back_stored_name) {
       await fs.unlink(path.join(UPLOADS_ROOT, docRow.back_stored_name)).catch(() => {});
     }
+    await fs.rm(path.join(UPLOADS_ROOT, '_previews', docRow.id), { recursive: true, force: true }).catch(() => {});
 
     db.prepare('DELETE FROM documents WHERE id = ?').run(docRow.id);
 

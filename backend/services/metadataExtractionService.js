@@ -14,6 +14,8 @@ const CATEGORY_MAP = new Set([
   'Legal',
   'Government Certificate',
   'Transport',
+  'Employment',
+  'Forms',
   'General',
   'Unknown'
 ]);
@@ -98,6 +100,9 @@ function buildField(key, label, result, sourceSide = null) {
     value: val,
     confidence,
     status,
+    uncertain: Boolean(val && (result?.uncertain || (confidence !== null && confidence < 0.72))),
+    box: val ? result?.box || null : null,
+    page: val ? result?.page || null : null,
     sourceSide: val ? result?.sourceSide || sourceSide || 'front' : null
   };
 }
@@ -182,7 +187,12 @@ function extractSpatialLabeledField(ocrLines, textLines, labels, options = {}) {
         if (cellInline) {
           const candidate = cleanValue(cellInline[1]);
           if (candidate && (!valueValidator || valueValidator(candidate))) {
-            return { value: candidate, confidence: toNormalizedConf(cell.confidence, lineConf) };
+            return {
+              value: candidate,
+              confidence: toNormalizedConf(cell.confidence, lineConf),
+              box: cell.box || line.box || null,
+              page: cell.page || line.page || 1
+            };
           }
         }
       }
@@ -201,7 +211,12 @@ function extractSpatialLabeledField(ocrLines, textLines, labels, options = {}) {
           candidate = cleanValue(kept.join(' '));
         }
         if (candidate && (!valueValidator || valueValidator(candidate))) {
-          return { value: candidate, confidence: lineConf };
+          return {
+            value: candidate,
+            confidence: lineConf,
+            box: line.box || null,
+            page: line.page || 1
+          };
         }
       }
     }
@@ -247,7 +262,12 @@ function extractSpatialLabeledField(ocrLines, textLines, labels, options = {}) {
             const joined = cleanValue(valParts.join(' '));
             if (joined && (!valueValidator || valueValidator(joined))) {
               const meanConf = valConfs.reduce((a, b) => a + b, 0) / Math.max(1, valConfs.length);
-              return { value: joined, confidence: Number(meanConf.toFixed(2)) };
+              return {
+                value: joined,
+                confidence: Number(meanConf.toFixed(2)),
+                box: line.box || null,
+                page: line.page || 1
+              };
             }
           }
         }
@@ -271,7 +291,9 @@ function extractSpatialLabeledField(ocrLines, textLines, labels, options = {}) {
           ) {
             return {
               value: nextCandidate,
-              confidence: toNormalizedConf(nextLine.confidence, lineConf * 0.94)
+              confidence: toNormalizedConf(nextLine.confidence, lineConf * 0.94),
+              box: nextLine.box || null,
+              page: nextLine.page || 1
             };
           }
         }
@@ -309,10 +331,15 @@ function extractFirstRegex(text, regex, groupIndex = 1, ocrLines = [], fallbackC
   const val = cleanValue(match?.[groupIndex]);
   if (!val) return { value: null, confidence: null };
 
-  // Use the matched OCR line's actual confidence if available
+  // Use the matched OCR line's actual confidence and bounding box if available
   const matchingLine = (ocrLines || []).find((l) => String(l.text || '').includes(val));
   const conf = matchingLine ? toNormalizedConf(matchingLine.confidence, fallbackConf) : fallbackConf;
-  return { value: val, confidence: conf };
+  return {
+    value: val,
+    confidence: conf,
+    box: matchingLine?.box || null,
+    page: matchingLine?.page || null
+  };
 }
 
 function extractDateByLabels(ocrLines, textLines, text, labels, fallbackRegex = null) {
@@ -723,26 +750,6 @@ function extractIdentityFields(text, textLines, ocrLines, documentType) {
     docNumber = extractFirstRegex(text, /\b([A-Z]{3}\d{7})\b/, 1, ocrLines, 0.86);
   } else if (!docNumber.value && documentType === 'Driving Licence') {
     docNumber = extractFirstRegex(text, /\b([A-Z]{2}[- ]?\d{2}[- ]?(?:19|20)\d{2}[- ]?\d{7})\b/, 1, ocrLines, 0.85);
-  }
-
-  // Passport TD3 MRZ fallback extraction when printed lines are blurred
-  if (documentType === 'Passport') {
-    const compactLines = textLines.map((l) => l.replace(/\s+/g, '').toUpperCase());
-    const l2 = compactLines.find((l) => /^[A-Z0-9<]{9}\d[A-Z]{3}\d{7}[MF<]\d{7}/.test(l));
-    if (l2) {
-      if (!docNumber.value) {
-        const mrzPassNo = l2.slice(0, 9).replace(/<+$/, '');
-        if (mrzPassNo) docNumber = { value: mrzPassNo, confidence: 0.85 };
-      }
-      if (!dob.value && /^\d{6}$/.test(l2.slice(13, 19))) {
-        const yy = Number(l2.slice(13, 15));
-        const yyyy = yy <= 26 ? 2000 + yy : 1900 + yy;
-        dob = { value: `${l2.slice(17, 19)}/${l2.slice(15, 17)}/${yyyy}`, confidence: 0.84 };
-      }
-      if (!gender.value && (l2[20] === 'M' || l2[20] === 'F')) {
-        gender = { value: l2[20] === 'M' ? 'Male' : 'Female', confidence: 0.84 };
-      }
-    }
   }
 
   // Passport TD3 MRZ fallback extraction when printed lines are blurred
@@ -1464,6 +1471,237 @@ function extractGeneralFields(text, textLines, ocrLines) {
   return fields;
 }
 
+function extractResumeFields(text, textLines, ocrLines) {
+  let fullName = extractSpatialLabeledField(
+    ocrLines,
+    textLines,
+    ['full name', 'name', 'candidate name'],
+    { valueValidator: isValidPersonName }
+  );
+  if (!fullName.value) {
+    for (let i = 0; i < Math.min(4, textLines.length); i++) {
+      const cand = cleanValue(textLines[i]);
+      if (
+        cand &&
+        !/resume|curriculum\s*vitae|summary|objective|contact|email|phone|http|@/i.test(cand) &&
+        isValidPersonName(cand) &&
+        cand.split(/\s+/).length >= 2 &&
+        cand.split(/\s+/).length <= 4
+      ) {
+        const lineObj = ocrLines?.[i];
+        fullName = {
+          value: cand,
+          confidence: lineObj ? toNormalizedConf(lineObj.confidence, 0.86) : 0.84,
+          box: lineObj?.box || null,
+          page: lineObj?.page || 1
+        };
+        break;
+      }
+    }
+  }
+
+  const email = extractFirstRegex(text, /([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/, 1, ocrLines, 0.90);
+  const phone = extractFirstRegex(text, /(\+?\d[\d\s\-()]{8,16}\d)/, 1, ocrLines, 0.85);
+  const address = extractMultilineAddress(ocrLines, textLines);
+
+  let skills = extractSpatialLabeledField(ocrLines, textLines, [
+    'technical skills',
+    'key skills',
+    'core skills',
+    'skills',
+    'technologies'
+  ]);
+  if (!skills.value) {
+    const idx = textLines.findIndex((l) => /^(?:technical\s+)?skills\s*[:\-]?$/i.test(l));
+    if (idx !== -1 && idx + 1 < textLines.length) {
+      skills = { value: cleanValue(textLines.slice(idx + 1, idx + 3).join(', ')), confidence: 0.84 };
+    }
+  }
+
+  let qualifications = extractSpatialLabeledField(ocrLines, textLines, [
+    'qualification',
+    'qualifications',
+    'education',
+    'degree',
+    'academic background'
+  ]);
+  if (!qualifications.value) {
+    qualifications = extractFirstRegex(
+      text,
+      /\b((?:Bachelor\s+of\s+[A-Za-z &()\-]{3,60}|Master\s+of\s+[A-Za-z &()\-]{3,60}|B\.?\s*Tech|M\.?\s*Tech|B\.?\s*E\.?|B\.?\s*Sc|M\.?\s*Sc|BCA|MCA|MBA|Ph\.?D)[^\r\n]{0,60})/i,
+      1,
+      ocrLines,
+      0.86
+    );
+  }
+
+  let experience = extractSpatialLabeledField(ocrLines, textLines, [
+    'total experience',
+    'work experience',
+    'experience',
+    'years of experience'
+  ]);
+  if (!experience.value) {
+    experience = extractFirstRegex(
+      text,
+      /\b(\d+(?:\.\d+)?\+?\s*(?:years?|yrs?)\s*(?:of\s+experience)?)/i,
+      1,
+      ocrLines,
+      0.85
+    );
+  }
+
+  let organizationNames = extractSpatialLabeledField(ocrLines, textLines, [
+    'current company',
+    'organization',
+    'employer',
+    'company'
+  ]);
+  if (!organizationNames.value) {
+    const orgMatches = [];
+    const orgRe = /\b([A-Z][A-Za-z0-9&., ]{2,45}(?:Pvt\.?\s*Ltd\.?|Private Limited|Ltd\.?|Inc\.?|Technologies|Solutions|Systems|University|Institute|College))\b/g;
+    let m;
+    while ((m = orgRe.exec(text)) !== null && orgMatches.length < 3) {
+      const org = cleanValue(m[1]);
+      if (org && !orgMatches.includes(org)) orgMatches.push(org);
+    }
+    if (orgMatches.length > 0) {
+      organizationNames = { value: orgMatches.join('; '), confidence: 0.80 };
+    }
+  }
+
+  return [
+    buildField('fullName', 'Full Name', fullName),
+    buildField('email', 'Email Address', email),
+    buildField('phoneNumber', 'Phone Number', phone),
+    ...(address.value ? [buildField('address', 'Address', address)] : []),
+    buildField('qualifications', 'Qualifications', qualifications),
+    buildField('skills', 'Skills', skills),
+    buildField('experience', 'Experience', experience),
+    ...(organizationNames.value ? [buildField('organizationNames', 'Organization Names', organizationNames)] : [])
+  ];
+}
+
+function extractExperienceLetterFields(text, textLines, ocrLines) {
+  let fullName = extractSpatialLabeledField(
+    ocrLines,
+    textLines,
+    ['employee name', 'name of employee', 'full name', 'name'],
+    { valueValidator: isValidPersonName }
+  );
+  if (!fullName.value) {
+    fullName = extractFirstRegex(
+      text,
+      /(?:this\s+is\s+to\s+certify\s+that|certify\s+that)\s+(?:Mr\.?|Ms\.?|Mrs\.?|Mx\.?)?\s*([A-Za-z][A-Za-z.\s']{2,45}?)(?=,|\s+(?:worked|was|has|emp|employee|bearing|holding)\b)/i,
+      1,
+      ocrLines,
+      0.86
+    );
+  }
+
+  let organizationName = extractSpatialLabeledField(ocrLines, textLines, [
+    'organization name',
+    'company name',
+    'employer',
+    'organization',
+    'company'
+  ]);
+  if (!organizationName.value) {
+    organizationName = extractFirstRegex(
+      text,
+      /(?:^|\n)\s*([A-Z][A-Za-z0-9&., ]{3,60}(?:Pvt\.?\s*Ltd\.?|Private Limited|Limited|Ltd\.?|Inc\.?|LLP|Solutions|Technologies|Systems|Corporation))\s*(?=\r?\n|$)/m,
+      1,
+      ocrLines,
+      0.84
+    );
+  }
+
+  let designation = extractSpatialLabeledField(ocrLines, textLines, ['designation', 'role', 'position', 'title']);
+  if (!designation.value) {
+    designation = extractFirstRegex(
+      text,
+      /(?:designated\s+as|worked\s+as|position\s+of|capacity\s+of)\s+(?:a\s+|an\s+)?([A-Za-z][A-Za-z0-9 &/\-]{2,45}?)(?=\s+(?:from|with|in|at|between)\b|,|\.|\r?\n|$)/i,
+      1,
+      ocrLines,
+      0.83
+    );
+  }
+
+  const joiningDate = normalizeDateToken(
+    extractDateByLabels(
+      ocrLines,
+      textLines,
+      text,
+      ['date of joining', 'joining date', 'joined on', 'start date'],
+      /\bfrom\s+(\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})\b/i
+    )
+  );
+  const issueDate = normalizeDateToken(
+    extractDateByLabels(
+      ocrLines,
+      textLines,
+      text,
+      ['last working day', 'relieving date', 'date of relieving', 'issue date', 'date'],
+      /\b(?:to|until|till)\s+(\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})\b/i
+    )
+  );
+  const experienceDuration = extractSpatialLabeledField(ocrLines, textLines, ['total experience', 'tenure', 'duration']);
+  const refNumber = extractSpatialLabeledField(ocrLines, textLines, ['ref no', 'reference no', 'reference number', 'employee id', 'emp id']);
+  const authority = extractSpatialLabeledField(ocrLines, textLines, ['authorized signatory', 'issuing authority', 'hr manager', 'signed by']);
+
+  return [
+    buildField('fullName', 'Employee Name', fullName),
+    buildField('organizationName', 'Organization Name', organizationName),
+    buildField('designation', 'Designation', designation),
+    buildField('joiningDate', 'Joining Date', joiningDate),
+    buildField('issueDate', 'Relieving / Issue Date', issueDate),
+    ...(experienceDuration.value ? [buildField('experience', 'Experience Duration', experienceDuration)] : []),
+    ...(refNumber.value ? [buildField('documentNumber', 'Reference / Employee ID', refNumber)] : []),
+    ...(authority.value ? [buildField('issuingAuthority', 'Issuing Authority', authority)] : [])
+  ];
+}
+
+function extractApplicationFormFields(text, textLines, ocrLines) {
+  const fullName = extractSpatialLabeledField(
+    ocrLines,
+    textLines,
+    ['applicant name', 'candidate name', 'full name', 'name of applicant', 'name'],
+    { valueValidator: isValidPersonName }
+  );
+  const appNo = extractSpatialLabeledField(ocrLines, textLines, [
+    'application number',
+    'application no',
+    'form no',
+    'form number',
+    'registration no',
+    'registration number'
+  ]);
+  const dob = normalizeDateToken(extractDateByLabels(ocrLines, textLines, text, ['date of birth', 'dob']));
+  const email = extractFirstRegex(text, /([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/, 1, ocrLines, 0.90);
+  const phone = extractFirstRegex(text, /(\+?\d[\d\s\-()]{8,16}\d)/, 1, ocrLines, 0.85);
+  const address = extractMultilineAddress(ocrLines, textLines);
+  const appliedFor = extractSpatialLabeledField(ocrLines, textLines, [
+    'applied for',
+    'position applied',
+    'course applied',
+    'post applied',
+    'program',
+    'category'
+  ]);
+  const issueDate = normalizeDateToken(extractDateByLabels(ocrLines, textLines, text, ['submission date', 'date', 'dated']));
+
+  return [
+    buildField('fullName', 'Applicant Name', fullName),
+    buildField('documentNumber', 'Application / Form No', appNo),
+    buildField('dateOfBirth', 'Date of Birth', dob),
+    buildField('email', 'Email Address', email),
+    buildField('phoneNumber', 'Phone Number', phone),
+    buildField('address', 'Address', address),
+    ...(appliedFor.value ? [buildField('appliedFor', 'Applied For', appliedFor)] : []),
+    ...(issueDate.value ? [buildField('issueDate', 'Submission Date', issueDate)] : [])
+  ];
+}
+
 function buildFieldsMap(fields) {
   const map = {};
   for (const f of fields) {
@@ -1472,6 +1710,9 @@ function buildFieldsMap(fields) {
       value: f.value,
       confidence: f.confidence,
       status: f.status,
+      uncertain: Boolean(f.uncertain),
+      box: f.box || null,
+      page: f.page || null,
       sourceSide: f.sourceSide || null
     };
   }
@@ -1485,6 +1726,15 @@ function toSnakeKey(camelKey = '') {
 }
 
 function extractFieldsForType(category, documentType, text, textLines, ocrLines) {
+  if (documentType === 'Resume / CV') {
+    return extractResumeFields(text, textLines, ocrLines);
+  }
+  if (documentType === 'Experience Letter') {
+    return extractExperienceLetterFields(text, textLines, ocrLines);
+  }
+  if (documentType === 'Application Form') {
+    return extractApplicationFormFields(text, textLines, ocrLines);
+  }
   if (documentType === 'Ration Card') {
     return extractRationCardFields(text, textLines, ocrLines);
   }
@@ -1640,6 +1890,9 @@ function buildExtractedFieldsSchema(fields) {
     out[snake] = {
       value: f.value || null,
       confidence: f.confidence ?? null,
+      uncertain: Boolean(f.uncertain),
+      box: f.box || null,
+      page: f.page || null,
       source_side: f.sourceSide || null,
       status: f.status
     };

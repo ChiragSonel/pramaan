@@ -1,41 +1,299 @@
-import math
 import cv2
 import numpy as np
 
 
+def _estimate_noise_and_blockiness(gray):
+    """Estimates high-frequency sensor noise (MAD residual) and 8x8 JPEG blockiness."""
+    h, w = gray.shape[:2]
+    if h < 32 or w < 32:
+        return 0.0, 0.0
+
+    # Sample center crop at native pixel resolution (no INTER_AREA smoothing) so real sensor noise isn't averaged out
+    if h > 900 or w > 900:
+        cy, cx = h // 2, w // 2
+        half = 450
+        g = gray[max(0, cy - half) : min(h, cy + half), max(0, cx - half) : min(w, cx + half)]
+    else:
+        g = gray
+    med = cv2.medianBlur(g, 3)
+    residual = np.abs(g.astype(np.float32) - med.astype(np.float32))
+    noise_mad = float(np.percentile(residual, 65))
+
+    # 8x8 boundary discontinuity vs interior step difference (JPEG blockiness indicator)
+    gf = g.astype(np.float32)
+    gh, gw = gf.shape
+    blockiness = 0.0
+    if gh >= 32 and gw >= 32:
+        h_diffs = np.abs(np.diff(gf, axis=1))
+        boundary_cols = np.arange(7, gw - 1, 8)
+        if boundary_cols.size >= 3:
+            b_mean = float(np.mean(h_diffs[:, boundary_cols]))
+            inner_mean = float(np.mean(h_diffs)) + 1e-4
+            blockiness = max(0.0, (b_mean / inner_mean) - 1.0)
+
+    return round(noise_mad, 2), round(blockiness, 3)
+
+
+def _detect_cropped_edges(gray):
+    """Detects whether document text/ink touches multiple outer borders (likely cropped)."""
+    h, w = gray.shape[:2]
+    if h < 80 or w < 80:
+        return False
+
+    blur = cv2.GaussianBlur(gray, (3, 3), 0)
+    _, inv_bin = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    mh = max(3, int(h * 0.012))
+    mw = max(3, int(w * 0.012))
+
+    # Ignore dark desk margins by checking that overall image isn't mostly dark border
+    border_strips = [
+        inv_bin[:mh, :],
+        inv_bin[h - mh :, :],
+        inv_bin[:, :mw],
+        inv_bin[:, w - mw :],
+    ]
+    edge_hits = 0
+    for strip in border_strips:
+        ink_frac = float(np.mean(strip > 0))
+        # Moderate ink fraction (between 4% and 55%) suggests clipped text/lines rather than solid dark desk
+        if 0.04 <= ink_frac <= 0.55:
+            edge_hits += 1
+    return edge_hits >= 2
+
+
+def detect_document_presence(img):
+    """
+    LEVEL 1: Document Detection.
+    Determines whether the uploaded image contains a readable document, estimates document bounds,
+    and flags blank, uniform, or non-document uploads.
+    """
+    if img is None or img.size == 0:
+        return {
+            "isReadableDocument": False,
+            "confidence": 0.0,
+            "hasDocumentBoundary": False,
+            "documentCoverage": 0.0,
+            "reason": "Empty or undecodable image buffer.",
+        }
+
+    h, w = img.shape[:2]
+    if h < 40 or w < 40:
+        return {
+            "isReadableDocument": False,
+            "confidence": 0.05,
+            "hasDocumentBoundary": False,
+            "documentCoverage": 0.0,
+            "reason": f"Image dimensions ({w}x{h}) are too small to contain readable document text.",
+        }
+
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    std_val = float(np.std(gray))
+    if std_val < 5.0:
+        return {
+            "isReadableDocument": False,
+            "confidence": 0.08,
+            "hasDocumentBoundary": False,
+            "documentCoverage": 0.0,
+            "reason": "Image appears blank or completely uniform with no readable strokes.",
+        }
+
+    # Estimate edge/text-stroke structure on downscaled image
+    det_scale = min(1.0, 720.0 / max(h, w))
+    small = (
+        cv2.resize(gray, (max(1, int(w * det_scale)), max(1, int(h * det_scale))), interpolation=cv2.INTER_AREA)
+        if det_scale < 0.99
+        else gray
+    )
+    edges = cv2.Canny(cv2.GaussianBlur(small, (3, 3), 0), 40, 130)
+    edge_density = float(np.mean(edges > 0))
+
+    # Adaptive foreground ink ratio
+    thr = cv2.adaptiveThreshold(small, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, 11)
+    ink_density = float(np.mean(thr > 0))
+
+    has_boundary = False
+    coverage = 1.0
+    try:
+        sh, sw = small.shape[:2]
+        dil = cv2.dilate(edges, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)), iterations=1)
+        cnts, _ = cv2.findContours(dil, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if cnts:
+            max_area = max(cv2.contourArea(c) for c in cnts)
+            ratio = float(max_area) / max(1.0, float(sh * sw))
+            if 0.20 <= ratio <= 0.96:
+                has_boundary = True
+                coverage = round(ratio, 3)
+    except Exception:
+        pass
+
+    is_readable = bool(edge_density >= 0.004 and ink_density >= 0.008 and std_val >= 8.0)
+    conf = min(
+        0.99,
+        max(
+            0.1,
+            0.35 + min(0.30, edge_density * 6.0) + min(0.25, std_val / 80.0) + (0.09 if has_boundary else 0.04),
+        ),
+    )
+    reason = (
+        "Readable document structure detected."
+        if is_readable
+        else "Insufficient text-stroke density or edge structure for a readable document."
+    )
+    return {
+        "isReadableDocument": is_readable,
+        "confidence": round(conf, 3),
+        "hasDocumentBoundary": has_boundary,
+        "documentCoverage": coverage,
+        "edgeDensity": round(edge_density, 4),
+        "inkDensity": round(ink_density, 4),
+        "reason": reason,
+    }
+
+
 def assess_image_quality(img):
-    """Computes objective quality metrics for adaptive OpenCV preprocessing."""
+    """
+    LEVEL 2: Comprehensive Image Quality Analysis.
+    Detects blur, low resolution, tilt/skew, uneven lighting/shadows, low contrast,
+    noise/compression artifacts, faded text, cropped edges, and complex backgrounds,
+    and computes an objective 0-100 qualityScore + recommended preprocessing techniques.
+    """
     h, w = img.shape[:2]
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
     mean_brightness = float(np.mean(gray))
     contrast_std = float(np.std(gray))
-    laplacian_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    p5, p10, p80, p95 = [float(v) for v in np.percentile(gray, (5, 10, 80, 95))]
+    dynamic_range = p95 - p5
+    fg_bg_sep = p80 - p10
 
-    # Estimate paper background illumination via 85th percentile per 4x4 tile so
-    # localized dark photos, QR codes, or phone status bars do not mimic lighting shadows.
+    laplacian_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    tenengrad = float(np.mean(gx * gx + gy * gy))
+
+    # Estimate paper background illumination via 92nd percentile per 4x4 tile
+    # (using 92nd percentile and discarding the single darkest header/photo tile prevents
+    # dark colored header banners or ID photos from mimicking uneven lighting shadows).
     cells = []
+    bg_stds = []
     ch, cw = max(1, h // 4), max(1, w // 4)
     for r in range(4):
         for c in range(4):
             patch = gray[r * ch : min(h, (r + 1) * ch), c * cw : min(w, (c + 1) * cw)]
             if patch.size > 0:
-                cells.append(float(np.percentile(patch, 85)))
-    illumination_spread = (max(cells) - min(cells)) if cells else 0.0
+                cells.append(float(np.percentile(patch, 92)))
+                hi = patch[patch >= np.percentile(patch, 50)]
+                if hi.size > 16:
+                    bg_stds.append(float(np.std(hi)))
+    if len(cells) >= 6:
+        sorted_cells = sorted(cells)
+        # Drop single lowest outlier tile (e.g. photo box or narrow dark header strip)
+        trimmed_cells = sorted_cells[2:] if len(sorted_cells) >= 8 else sorted_cells[1:]
+        illumination_spread = max(trimmed_cells) - min(trimmed_cells)
+    else:
+        illumination_spread = (max(cells) - min(cells)) if cells else 0.0
+    bg_complexity = float(np.median(bg_stds)) if bg_stds else 0.0
+
+    sat_complexity = 0.0
+    if img.ndim == 3:
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        sat_complexity = float(np.percentile(hsv[:, :, 1], 75))
+
+    noise_mad, blockiness = _estimate_noise_and_blockiness(gray)
+    is_cropped = _detect_cropped_edges(gray)
+
+    is_blurry = laplacian_var < 95.0 or (laplacian_var < 140.0 and tenengrad < 650.0)
+    is_low_light = mean_brightness < 95.0
+    is_overexposed = mean_brightness > 210.0 and contrast_std < 38.0
+    has_shadows = illumination_spread > 40.0 and mean_brightness < 230.0
+    is_low_contrast = contrast_std < 28.0 or dynamic_range < 85.0
+    is_low_res = min(w, h) < 950
+    has_noise = noise_mad > 6.5 or blockiness > 0.35
+    has_faded_text = (fg_bg_sep < 52.0 and not is_overexposed) or (contrast_std < 32.0 and laplacian_var < 120.0)
+    has_complex_bg = bg_complexity > 22.0 or (sat_complexity > 75.0 and bg_complexity > 14.0)
+    is_dull = mean_brightness < 185.0 or contrast_std < 28.0 or laplacian_var < 95.0
+
+    # Compute calibrated 0-100 quality score
+    q_score = 96.0
+    issues = []
+    recommended = []
+
+    if is_blurry:
+        sev = "high" if laplacian_var < 50.0 else "medium"
+        q_score -= 22.0 if sev == "high" else 13.0
+        issues.append({"code": "blur", "label": "Blurred / Out-of-Focus Text", "severity": sev})
+        recommended.append("deblur_sharpen")
+    if is_low_res:
+        sev = "high" if min(w, h) < 600 else "medium"
+        q_score -= 16.0 if sev == "high" else 9.0
+        issues.append({"code": "low_resolution", "label": f"Low Resolution ({w}x{h})", "severity": sev})
+        recommended.append("super_resolution")
+    if is_low_light:
+        q_score -= 14.0
+        issues.append({"code": "low_light", "label": "Low Light / Underexposed", "severity": "medium"})
+        recommended.append("gamma_clahe")
+    if is_overexposed:
+        q_score -= 14.0
+        issues.append({"code": "overexposed", "label": "Glare / Overexposed Highlights", "severity": "medium"})
+        recommended.append("glare_correction")
+    if has_shadows:
+        q_score -= 12.0
+        issues.append({"code": "shadows", "label": "Shadows / Uneven Illumination", "severity": "medium"})
+        recommended.append("shadow_normalization")
+    if is_low_contrast:
+        q_score -= 11.0
+        issues.append({"code": "low_contrast", "label": "Low Contrast", "severity": "medium"})
+        recommended.append("clahe_contrast")
+    if has_noise:
+        q_score -= 10.0
+        issues.append({"code": "noise_artifacts", "label": "Sensor Noise / Compression Artifacts", "severity": "low"})
+        recommended.append("denoising")
+    if has_faded_text:
+        q_score -= 10.0
+        issues.append({"code": "faded_text", "label": "Faded / Faint Text Strokes", "severity": "medium"})
+        recommended.append("faded_grayscale_boost")
+    if is_cropped:
+        q_score -= 8.0
+        issues.append({"code": "cropped_edges", "label": "Document Edges Potentially Cropped", "severity": "medium"})
+    if has_complex_bg:
+        q_score -= 8.0
+        issues.append({"code": "complex_background", "label": "Textured / Complex Background", "severity": "low"})
+        recommended.append("adaptive_thresholding")
+
+    quality_score = int(max(5, min(99, round(q_score))))
+    quality_grade = (
+        "Excellent" if quality_score >= 88 else "Good" if quality_score >= 74 else "Fair" if quality_score >= 55 else "Poor"
+    )
+    if not recommended:
+        recommended = ["geometric_normalization"]
 
     return {
         "width": int(w),
         "height": int(h),
         "brightness": round(mean_brightness, 1),
         "contrast": round(contrast_std, 1),
+        "dynamicRange": round(dynamic_range, 1),
         "blurScore": round(laplacian_var, 1),
+        "tenengradScore": round(tenengrad, 1),
         "illuminationSpread": round(illumination_spread, 1),
-        "isBlurry": laplacian_var < 95.0,
-        "isLowLight": mean_brightness < 95.0,
-        "isOverexposed": mean_brightness > 210.0 and contrast_std < 38.0,
-        "hasShadows": illumination_spread > 40.0 and mean_brightness < 230.0,
-        "isLowContrast": contrast_std < 28.0,
-        "isDull": mean_brightness < 185.0 or contrast_std < 28.0 or laplacian_var < 95.0,
-        "isLowRes": min(w, h) < 950,
+        "noiseScore": noise_mad,
+        "jpegBlockiness": blockiness,
+        "fadedTextScore": round(fg_bg_sep, 1),
+        "backgroundComplexity": round(bg_complexity, 1),
+        "isBlurry": bool(is_blurry),
+        "isLowLight": bool(is_low_light),
+        "isOverexposed": bool(is_overexposed),
+        "hasShadows": bool(has_shadows),
+        "isLowContrast": bool(is_low_contrast),
+        "isDull": bool(is_dull),
+        "isLowRes": bool(is_low_res),
+        "hasNoiseOrArtifacts": bool(has_noise),
+        "hasFadedText": bool(has_faded_text),
+        "isCropped": bool(is_cropped),
+        "hasComplexBackground": bool(has_complex_bg),
+        "qualityScore": quality_score,
+        "qualityGrade": quality_grade,
+        "qualityIssues": issues,
+        "recommendedTechniques": list(dict.fromkeys(recommended)),
         "aspectRatio": round(float(w) / max(1.0, float(h)), 3),
     }
 
@@ -60,7 +318,11 @@ def detect_and_warp_document(img):
 
     # Downscale for stable edge/contour extraction while warping full-resolution source
     det_scale = min(1.0, 900.0 / max(1, max(h, w)))
-    small = cv2.resize(img, (max(1, int(w * det_scale)), max(1, int(h * det_scale))), interpolation=cv2.INTER_AREA) if det_scale < 0.99 else img
+    small = (
+        cv2.resize(img, (max(1, int(w * det_scale)), max(1, int(h * det_scale))), interpolation=cv2.INTER_AREA)
+        if det_scale < 0.99
+        else img
+    )
     sh, sw = small.shape[:2]
     small_area = float(sh * sw)
 
@@ -93,7 +355,7 @@ def detect_and_warp_document(img):
         peri = cv2.arcLength(cnt, True)
         approx = cv2.approxPolyDP(cnt, 0.025 * peri, True)
         if len(approx) == 4 and cv2.isContourConvex(approx):
-            pts_full = (approx.reshape(4, 2).astype("float32") / max(1e-6, det_scale))
+            pts_full = approx.reshape(4, 2).astype("float32") / max(1e-6, det_scale)
             rect = _order_quad_points(pts_full)
             (tl, tr, br, bl) = rect
             width_a = np.linalg.norm(br - bl)
@@ -120,14 +382,11 @@ def detect_and_warp_document(img):
             inner_p80 = float(np.percentile(inner_vals, 80))
             outer_p80 = float(np.percentile(outer_vals, 80))
 
-            # If most of the outer area has paper-level brightness matching the inner area
-            # (including under low-light conditions), the contour is an inner table/border.
             if outer_p80 >= 85.0 and abs(inner_p80 - outer_p80) < 28.0 and abs(inner_mean - outer_mean) < 35.0:
                 continue
             if outer_mean >= 210.0 and abs(inner_mean - outer_mean) < 25.0:
                 continue
 
-            # Reject contours that leave a large paper header/footer outside
             min_y = float(min(tl[1], tr[1]))
             max_y = float(max(bl[1], br[1]))
             if ratio < 0.55 and (min_y > h * 0.22 or (h - max_y) > h * 0.25):
@@ -148,14 +407,12 @@ def detect_and_warp_document(img):
 def estimate_skew_angle(img):
     """Estimates dominant text line tilt angle in degrees (-25 to +25)."""
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
-    # Normalize local illumination before Otsu thresholding
     bg = cv2.medianBlur(gray, 25)
     diff = 255 - cv2.absdiff(gray, bg) if np.mean(gray) > 127 else gray
     inv = cv2.bitwise_not(diff)
     blur = cv2.GaussianBlur(inv, (3, 3), 0)
     _, thresh = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
-    # Connect horizontal words along lines to measure baseline angles cleanly
     h, w = gray.shape
     kw = max(15, min(40, w // 35))
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kw, 3))
@@ -182,7 +439,6 @@ def estimate_skew_angle(img):
     if not angles:
         return 0.0
 
-    # Weighted median favors longer text lines
     angles.sort(key=lambda item: item[0])
     total_weight = sum(wt for _, wt in angles)
     acc = 0.0
@@ -235,8 +491,97 @@ def upscale_for_small_text(img, min_short_edge=1200, max_long_edge=2200):
         return img, 1.0
     new_w = int(round(w * scale))
     new_h = int(round(h * scale))
-    resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
+    resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
     return resized, round(scale, 2)
+
+
+def super_resolve_text(img):
+    """
+    Applies Lanczos super-resolution upscaling + edge-preserving bilateral denoising +
+    stroke-sharpening unsharp filter for low-resolution documents.
+    """
+    h, w = img.shape[:2]
+    short_edge = min(h, w)
+    long_edge = max(h, w)
+    if short_edge < 1350 and long_edge < 2400:
+        scale = min(2.2, 1450.0 / max(1, short_edge))
+        if long_edge * scale > 2400:
+            scale = 2400.0 / max(1, long_edge)
+        if scale > 1.1:
+            img = cv2.resize(
+                img,
+                (int(round(w * scale)), int(round(h * scale))),
+                interpolation=cv2.INTER_LANCZOS4,
+            )
+
+    bgr = img if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    l_chan, a_chan, b_chan = cv2.split(lab)
+
+    clean_l = cv2.bilateralFilter(l_chan, 5, 24, 24)
+    clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
+    enh_l = clahe.apply(clean_l)
+    gauss = cv2.GaussianBlur(enh_l, (0, 0), 0.9)
+    sharp_l = cv2.addWeighted(enh_l, 1.4, gauss, -0.4, 0)
+    return cv2.cvtColor(cv2.merge([sharp_l, a_chan, b_chan]), cv2.COLOR_LAB2BGR)
+
+
+def denoise_and_clean_artifacts(img):
+    """Cleans JPEG ringing and camera sensor noise while preserving character strokes."""
+    bgr = img if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    h, w = bgr.shape[:2]
+    if max(h, w) <= 3000:
+        denoised = cv2.fastNlMeansDenoisingColored(bgr, None, 5, 5, 7, 17)
+    else:
+        denoised = cv2.bilateralFilter(bgr, 5, 30, 30)
+
+    lab = cv2.cvtColor(denoised, cv2.COLOR_BGR2LAB)
+    l_chan, a_chan, b_chan = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=1.7, tileGridSize=(8, 8))
+    l_enh = clahe.apply(l_chan)
+    gauss = cv2.GaussianBlur(l_enh, (0, 0), 1.0)
+    l_sharp = cv2.addWeighted(l_enh, 1.25, gauss, -0.25, 0)
+    return cv2.cvtColor(cv2.merge([l_sharp, a_chan, b_chan]), cv2.COLOR_LAB2BGR)
+
+
+def _fast_morph_bg(gray_chan, ksize):
+    """Computes smooth background illumination at 1/4 scale (~40x faster on high-res photos)."""
+    h, w = gray_chan.shape[:2]
+    if max(h, w) <= 700:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+        bg = cv2.morphologyEx(gray_chan, cv2.MORPH_CLOSE, k)
+        return cv2.GaussianBlur(bg, (ksize, ksize), 0)
+    scale = 0.25
+    sw, sh = max(32, int(round(w * scale))), max(32, int(round(h * scale)))
+    small = cv2.resize(gray_chan, (sw, sh), interpolation=cv2.INTER_AREA)
+    sk = max(11, int(round(ksize * scale)) | 1)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (sk, sk))
+    bg_small = cv2.morphologyEx(small, cv2.MORPH_CLOSE, k)
+    bg_small = cv2.GaussianBlur(bg_small, (sk, sk), 0)
+    return cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def enhance_faded_and_grayscale(img):
+    """
+    Grayscale normalization + local Sauvola-style contrast boost for faded ink or
+    complex textured backgrounds without erasing thin Devanagari/Latin matras.
+    """
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    h, w = gray.shape[:2]
+    ksize = max(31, (min(h, w) // 16) | 1)
+    bg = _fast_morph_bg(gray, ksize)
+    norm = cv2.divide(gray, np.maximum(bg, 20), scale=255)
+    blended = np.clip(0.72 * norm.astype(np.float32) + 0.28 * gray.astype(np.float32), 0, 255).astype(np.uint8)
+
+    p2, p98 = np.percentile(blended, (2, 98))
+    span = max(18.0, float(p98 - p2))
+    stretched = np.clip((blended.astype(np.float32) - p2) * (255.0 / span), 0, 255).astype(np.uint8)
+
+    clahe = cv2.createCLAHE(clipLimit=2.4, tileGridSize=(8, 8))
+    enh = clahe.apply(stretched)
+    gauss = cv2.GaussianBlur(enh, (0, 0), 0.9)
+    sharp = cv2.addWeighted(enh, 1.35, gauss, -0.35, 0)
+    return cv2.cvtColor(sharp, cv2.COLOR_GRAY2BGR)
 
 
 def enhance_shadow_and_contrast(img):
@@ -245,19 +590,14 @@ def enhance_shadow_and_contrast(img):
     lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
     l_chan, a_chan, b_chan = cv2.split(lab)
 
-    # Large closing kernel avoids washing out stamped/medium-sized digits into background estimate
     h, w = l_chan.shape
     ksize = max(41, (min(h, w) // 6) | 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
-    bg_est = cv2.morphologyEx(l_chan, cv2.MORPH_CLOSE, kernel)
-    bg_est = cv2.GaussianBlur(bg_est, (ksize, ksize), 0)
+    bg_est = _fast_morph_bg(l_chan, ksize)
     bg_float = np.maximum(bg_est.astype(np.float32), 20.0)
 
-    # Blend illumination normalization with original luminance so pale text stays intact
     norm_l = np.clip((l_chan.astype(np.float32) / bg_float) * 238.0, 0, 255)
     blended_l = np.clip(0.65 * norm_l + 0.35 * l_chan.astype(np.float32), 0, 255).astype(np.uint8)
 
-    # Gentle CLAHE contrast boost + edge-preserving denoise + mild unsharp mask
     clahe = cv2.createCLAHE(clipLimit=1.6, tileGridSize=(8, 8))
     enhanced_l = clahe.apply(blended_l)
     enhanced_l = cv2.bilateralFilter(enhanced_l, 5, 25, 25)
@@ -278,7 +618,6 @@ def enhance_dull_and_low_quality(img):
     lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
     l_chan, a_chan, b_chan = cv2.split(lab)
 
-    # Stretch luminance between 2nd and 98th percentile to separate dull ink from aged/dim paper
     p2, p98 = np.percentile(l_chan, (2, 98))
     span = max(20.0, float(p98 - p2))
     l_stretched = np.clip((l_chan.astype(np.float32) - p2) * (255.0 / span), 0, 255).astype(np.uint8)
@@ -299,7 +638,6 @@ def enhance_dull_and_low_quality(img):
     l_enhanced = clahe.apply(l_stretched)
     merged = cv2.cvtColor(cv2.merge([l_enhanced, a_chan, b_chan]), cv2.COLOR_LAB2BGR)
 
-    # Light fastNlMeans denoising removes grainy camera noise without erasing thin letters
     h_img, w_img = merged.shape[:2]
     if max(h_img, w_img) <= 3200:
         merged = cv2.fastNlMeansDenoisingColored(merged, None, 4, 4, 7, 15)
@@ -315,8 +653,7 @@ def adaptive_binarize(img):
 
     h, w = gray.shape
     ksize = max(35, (min(h, w) // 14) | 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
-    bg = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, kernel)
+    bg = _fast_morph_bg(gray, ksize)
     norm = cv2.divide(gray, np.maximum(bg, 20), scale=255)
     blended = np.clip(0.7 * norm.astype(np.float32) + 0.3 * gray.astype(np.float32), 0, 255).astype(np.uint8)
 
@@ -338,10 +675,8 @@ def deblur_and_sharpen(img):
     lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
     l_chan, a_chan, b_chan = cv2.split(lab)
 
-    # Smooth compression/sensor ringing while preserving glyph edges
     clean_l = cv2.bilateralFilter(l_chan, 5, 22, 22)
 
-    # Coarse + fine unsharp mask to recover blurred character strokes
     coarse_blur = cv2.GaussianBlur(clean_l, (0, 0), 2.0)
     deblurred_l = cv2.addWeighted(clean_l, 1.55, coarse_blur, -0.55, 0)
     fine_blur = cv2.GaussianBlur(deblurred_l, (0, 0), 0.9)
@@ -380,26 +715,96 @@ _VARIANT_BUILDERS = {
     "deblurred": deblur_and_sharpen,
     "glare_corrected": enhance_glare_and_overexposed,
     "adaptive_binarized": adaptive_binarize,
+    "super_resolved": super_resolve_text,
+    "denoised": denoise_and_clean_artifacts,
+    "faded_grayscale": enhance_faded_and_grayscale,
 }
+
+
+def select_targeted_variants(quality):
+    """
+    Strictly quality-guided variant selection: picks only the preprocessing variants
+    warranted by the measured image quality issues instead of running every filter blindly.
+    """
+    if not quality:
+        return ["raw_oriented", "deskewed_upscaled"]
+
+    is_crisp = (
+        not quality.get("isBlurry")
+        and not quality.get("isLowLight")
+        and not quality.get("hasShadows")
+        and not quality.get("isLowContrast")
+        and not quality.get("hasFadedText")
+        and not quality.get("hasNoiseOrArtifacts")
+        and not quality.get("isOverexposed")
+        and quality.get("blurScore", 0) >= 120.0
+        and not quality.get("isLowRes")
+    )
+    if is_crisp:
+        return ["raw_oriented", "dull_enhanced"]
+
+    selected = []
+    if quality.get("isBlurry"):
+        selected.append("deblurred")
+    if quality.get("isLowRes"):
+        selected.append("super_resolved")
+    if quality.get("hasShadows"):
+        selected.append("shadow_contrast")
+    if quality.get("isOverexposed"):
+        selected.append("glare_corrected")
+    if quality.get("isLowLight") or quality.get("isLowContrast") or quality.get("isDull"):
+        selected.append("dull_enhanced")
+    if quality.get("hasFadedText") or quality.get("hasComplexBackground"):
+        selected.append("faded_grayscale")
+    if quality.get("hasNoiseOrArtifacts"):
+        selected.append("denoised")
+
+    # Always include clean upscaled/adaptive fallbacks for recovery if primary yields poor OCR
+    selected.extend(["deskewed_upscaled", "adaptive_binarized"])
+    return list(dict.fromkeys(selected))
 
 
 def prepare_document_geometry(img):
     """
-    Inspects image quality and runs geometric normalization (perspective crop, deskew,
-    and small-text upscaling) without eagerly rendering all enhancement filters.
+    Inspects document presence and image quality, then runs geometric normalization
+    (perspective crop, deskew, and small-text upscaling) without eagerly rendering all filters.
     """
+    doc_detection = detect_document_presence(img)
     raw_quality = assess_image_quality(img)
     warped, perspective_applied = detect_and_warp_document(img)
     skew_angle = estimate_skew_angle(warped)
     deskewed = rotate_image_bound(warped, skew_angle)
     upscaled, scale = upscale_for_small_text(deskewed)
+
+    is_skewed = abs(float(skew_angle)) >= 1.2
+    quality_issues = list(raw_quality.get("qualityIssues") or [])
+    q_score = int(raw_quality.get("qualityScore", 85))
+    if is_skewed:
+        q_score = max(5, q_score - 6)
+        quality_issues.append(
+            {"code": "skewed", "label": f"Skewed / Tilted ({skew_angle}°)", "severity": "low"}
+        )
+
+    quality = {
+        **raw_quality,
+        "qualityScore": q_score,
+        "qualityIssues": quality_issues,
+        "isSkewed": is_skewed,
+        "perspectiveCorrected": perspective_applied,
+        "skewAngleDeg": skew_angle,
+        "upscaleFactor": scale,
+    }
+    quality["recommendedTechniques"] = list(
+        dict.fromkeys(
+            (["perspective_warp"] if perspective_applied else [])
+            + (["deskew"] if is_skewed else [])
+            + list(raw_quality.get("recommendedTechniques") or [])
+        )
+    )
+
     return {
-        "quality": {
-            **raw_quality,
-            "perspectiveCorrected": perspective_applied,
-            "skewAngleDeg": skew_angle,
-            "upscaleFactor": scale,
-        },
+        "documentDetection": doc_detection,
+        "quality": quality,
         "deskewed": deskewed,
         "upscaled": upscaled,
     }
@@ -428,10 +833,12 @@ def build_preprocessed_variants(img):
         "raw_oriented": deskewed,
         "deskewed_upscaled": upscaled,
     }
-    for name in _VARIANT_BUILDERS:
-        variants[name] = render_variant(name, deskewed, upscaled)
+    for name in select_targeted_variants(geom["quality"]):
+        if name not in variants:
+            variants[name] = render_variant(name, deskewed, upscaled)
 
     return {
+        "documentDetection": geom["documentDetection"],
         "quality": geom["quality"],
         "variants": variants,
     }

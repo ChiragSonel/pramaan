@@ -39,7 +39,7 @@ app.use(
       return callback(new Error('Origin not allowed by CORS'));
     },
     credentials: true,
-    exposedHeaders: ['X-Page-Number', 'X-Total-Pages']
+    exposedHeaders: ['X-Page-Number', 'X-Total-Pages', 'X-Side', 'X-Enhanced']
   })
 );
 

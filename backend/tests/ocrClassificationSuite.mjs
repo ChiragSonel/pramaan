@@ -4,7 +4,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { runDualSideOcr, runEnhancedOcr } from '../services/ocrService.js';
+import { runDualSideOcr, runEnhancedOcr, shutdownOcrWorkers } from '../services/ocrService.js';
 import { extractDocumentMetadata } from '../services/metadataExtractionService.js';
 import { runOfficialFormatValidation } from '../services/formatValidationService.js';
 
@@ -833,6 +833,7 @@ async function main() {
 
     console.log(JSON.stringify(summary, null, 2));
   } finally {
+    await shutdownOcrWorkers().catch(() => {});
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 }

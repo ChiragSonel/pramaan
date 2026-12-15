@@ -131,6 +131,21 @@ export function normalizeDocument(doc) {
     extractedMetadata: doc.screening?.metadata || null,
     formatValidation: doc.screening?.formatValidation || null,
     mockDatabaseMatch: doc.screening?.mockDatabaseMatch || null,
+    calibratedConfidence: doc.screening?.calibratedConfidence ?? doc.screening?.metadata?.calibratedConfidence ?? doc.screening?.confidenceScore ?? null,
+    engineUsed: doc.screening?.engineUsed || doc.screening?.metadata?.engineUsed || null,
+    variantUsed: doc.screening?.variantUsed || doc.screening?.metadata?.variantUsed || null,
+    appliedTechniques: doc.screening?.appliedTechniques || doc.screening?.metadata?.appliedTechniques || [],
+    processingMs: doc.screening?.processingMs ?? doc.screening?.metadata?.processingMs ?? null,
+    hasEnhancedPreview: Boolean(doc.screening?.hasEnhancedPreview ?? doc.screening?.metadata?.hasEnhancedPreview),
+    qualityMetrics: doc.screening?.qualityMetrics || doc.screening?.metadata?.qualityMetrics || null,
+    documentDetection: doc.screening?.documentDetection || doc.screening?.metadata?.documentDetection || null,
+    layout: doc.screening?.layout || doc.screening?.metadata?.layout || null,
+    forensics: doc.screening?.forensics || doc.screening?.metadata?.forensics || null,
+    engineComparison: doc.screening?.engineComparison || doc.screening?.metadata?.engineComparison || null,
+    fieldValidations: doc.screening?.fieldValidations || doc.screening?.metadata?.fieldValidations || {},
+    originalOcrText: doc.screening?.originalOcrText || doc.screening?.metadata?.originalOcrText || null,
+    recoveredTokensCount: doc.screening?.recoveredTokensCount ?? doc.screening?.metadata?.recoveredTokensCount ?? 0,
+    uncertainTokens: doc.screening?.uncertainTokens || doc.screening?.metadata?.uncertainTokens || [],
     pageCount: doc.screening?.metadata?.pageCount || (doc.hasBackSide ? 2 : 1),
     rawText: doc.screening?.extractedText || '',
     summary: doc.screening?.summary || '',
@@ -241,6 +256,27 @@ export const api = {
         page: Number(res.headers.get('X-Page-Number') || page || 1),
         totalPages: Number(res.headers.get('X-Total-Pages') || 1),
         side: res.headers.get('X-Side') || null
+      };
+    },
+    fetchEnhancedPreviewPage: async (id, page = 1) => {
+      const token = getAuthToken();
+      const res = await fetch(
+        apiUrl(`/api/documents/${encodeURIComponent(id)}/enhanced-preview?page=${encodeURIComponent(page)}`),
+        {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          credentials: 'include'
+        }
+      );
+      if (!res.ok) {
+        throw new Error(`Enhanced preview failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      return {
+        url: URL.createObjectURL(blob),
+        page: Number(res.headers.get('X-Page-Number') || page || 1),
+        totalPages: Number(res.headers.get('X-Total-Pages') || 1),
+        side: res.headers.get('X-Side') || null,
+        isEnhanced: res.headers.get('X-Enhanced') === 'true'
       };
     },
     delete: (id) => apiFetch(`/api/documents/${encodeURIComponent(id)}`, { method: 'DELETE' }),

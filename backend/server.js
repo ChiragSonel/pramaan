@@ -10,7 +10,20 @@ const { default: app } = await import('./app.js');
 
 const PORT = Number(process.env.PORT || 5000);
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   const smtpReady = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
   console.log(`PRAMAAN Backend API running on http://localhost:${PORT} (SMTP: ${smtpReady ? 'configured' : 'dev_preview'})`);
 });
+
+const shutdown = async () => {
+  try {
+    const { shutdownOcrWorkers } = await import('./services/ocrService.js');
+    await shutdownOcrWorkers();
+  } catch {
+    // ignore
+  }
+  server.close(() => process.exit(0));
+};
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

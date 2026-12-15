@@ -7,6 +7,7 @@ import {
   downloadDocument,
   viewDocumentFile,
   previewDocumentPage,
+  previewEnhancedDocumentPage,
   deleteDocument,
   reviewDocument
 } from '../controllers/documentController.js';
@@ -58,6 +59,7 @@ router.get('/:id', validate({ params: idParamSchema }), getDocument);
 router.get('/:id/download', validate({ params: idParamSchema }), downloadDocument);
 router.get('/:id/file', validate({ params: idParamSchema }), viewDocumentFile);
 router.get('/:id/preview', validate({ params: idParamSchema }), previewDocumentPage);
+router.get('/:id/enhanced-preview', validate({ params: idParamSchema }), previewEnhancedDocumentPage);
 router.delete('/:id', validate({ params: idParamSchema }), deleteDocument);
 router.post(
   '/:id/review',

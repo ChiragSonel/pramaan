@@ -10,36 +10,53 @@ import { runDualSideOcr, runEnhancedOcr } from './ocrService.js';
 import { runOfficialFormatValidation } from './formatValidationService.js';
 import { matchAgainstMockDatabase } from './mockRecordService.js';
 
-// Simple in-process asynchronous job queue
+// Bounded concurrent asynchronous job queue
 const jobQueue = [];
-let isWorkerRunning = false;
+const MAX_CONCURRENCY = 2;
+let activeWorkers = 0;
 
 /**
  * Extracts text, bounding-box lines, and OCR quality metrics using the upgraded multi-attempt pipeline.
  */
-export async function extractDocumentTextWithMetrics(filePath, mimeType, backFilePath = null, backMimeType = null) {
+export async function extractDocumentTextWithMetrics(
+  filePath,
+  mimeType,
+  backFilePath = null,
+  backMimeType = null,
+  options = {}
+) {
   try {
     const res = backFilePath
       ? await runDualSideOcr({
           frontPath: filePath,
           frontMimeType: mimeType,
           backPath: backFilePath,
-          backMimeType
+          backMimeType,
+          options
         })
-      : await runEnhancedOcr(filePath, mimeType);
+      : await runEnhancedOcr(filePath, mimeType, options);
     return {
       text: res.text || '',
+      originalOcrText: res.originalOcrText ?? res.text ?? '',
       frontOcrText: res.frontOcrText ?? res.text ?? '',
       backOcrText: res.backOcrText || '',
       rawOcrConfidence: res.ocrConfidence ?? null,
       pageCount: res.pageCount || 1,
+      processingMs: res.processingMs || null,
       engineUsed: res.engineUsed || null,
       variantUsed: res.variantUsed || null,
+      appliedTechniques: res.appliedTechniques || [],
+      recoveredTokensCount: res.recoveredTokensCount || 0,
+      uncertainTokens: res.uncertainTokens || [],
+      engineComparison: res.engineComparison || null,
       lines: res.lines || [],
+      documentDetection: res.documentDetection || null,
       quality: res.quality || null,
+      layout: res.layout || null,
       visualFeatures: res.visualFeatures || null,
       forensics: res.forensics || null,
       attempts: res.attempts || [],
+      enhancedPreviewFiles: res.enhancedPreviewFiles || [],
       enhancedImageBase64: res.enhancedImageBase64 || null,
       enhancedImageMimeType: res.enhancedImageMimeType || null
     };
@@ -47,17 +64,26 @@ export async function extractDocumentTextWithMetrics(filePath, mimeType, backFil
     console.warn('[Text Extraction Warning]:', err?.message || err);
     return {
       text: '',
+      originalOcrText: '',
       frontOcrText: '',
       backOcrText: '',
       rawOcrConfidence: null,
       pageCount: 1,
+      processingMs: null,
       engineUsed: 'error',
       variantUsed: null,
+      appliedTechniques: [],
+      recoveredTokensCount: 0,
+      uncertainTokens: [],
+      engineComparison: null,
       lines: [],
+      documentDetection: null,
       quality: null,
+      layout: null,
       visualFeatures: null,
       forensics: null,
-      attempts: []
+      attempts: [],
+      enhancedPreviewFiles: []
     };
   }
 }
@@ -186,14 +212,10 @@ function screenWithRuleFallback(extractedText, docType, originalName) {
     confidenceScore -= 30;
   }
 
-  if (docType === 'Resume' && text.length >= 30) {
+  if ((docType === 'Resume' || docType === 'Resume / CV') && text.length >= 30) {
     if (!/@/.test(text)) {
       findings.push({ issue: 'Missing contact email address in resume', severity: 'medium' });
       confidenceScore -= 10;
-    }
-    if (!/\b(address|sector|city|street|road|india|gujarat|delhi|mumbai|bangalore)\b/i.test(text)) {
-      findings.push({ issue: 'Missing residential address information', severity: 'low' });
-      confidenceScore -= 6;
     }
   }
 
@@ -230,11 +252,13 @@ async function processDocumentScreening(documentId, actorUserId) {
 
   const filePath = path.join(UPLOADS_ROOT, docRow.stored_name);
   const backFilePath = docRow.back_stored_name ? path.join(UPLOADS_ROOT, docRow.back_stored_name) : null;
+  const enhancedOutputDir = path.join(UPLOADS_ROOT, '_previews', documentId);
   const ocrResult = await extractDocumentTextWithMetrics(
     filePath,
     docRow.mime_type,
     backFilePath,
-    docRow.back_mime_type || null
+    docRow.back_mime_type || null,
+    { enhancedOutputDir }
   );
   const extractedText = ocrResult.text;
   const rawOcrConfidence = ocrResult.rawOcrConfidence;
@@ -386,6 +410,7 @@ async function processDocumentScreening(documentId, actorUserId) {
     classificationReason: metadataResult.classificationReason || '',
     topCandidates: metadataResult.topCandidates || [],
     extractionConfidence: metadataResult.extractionConfidence,
+    calibratedConfidence: formatValidation.calibratedConfidence ?? evaluation.confidenceScore,
     ocrQuality: metadataResult.ocrQuality,
     document_category: metadataResult.document_category || metadataResult.category,
     document_type: metadataResult.document_type || metadataResult.documentType,
@@ -393,21 +418,37 @@ async function processDocumentScreening(documentId, actorUserId) {
     classification_status: metadataResult.classification_status || metadataResult.classificationStatus || 'IDENTIFIED',
     front_ocr_text: metadataResult.front_ocr_text ?? ocrResult.frontOcrText ?? '',
     back_ocr_text: metadataResult.back_ocr_text ?? ocrResult.backOcrText ?? '',
+    originalOcrText: ocrResult.originalOcrText || extractedText,
+    recoveredTokensCount: ocrResult.recoveredTokensCount || 0,
+    uncertainTokens: ocrResult.uncertainTokens || [],
     extracted_fields: metadataResult.extracted_fields || {},
     missing_fields: metadataResult.missing_fields || [],
+    fieldValidations: formatValidation.fieldValidations || {},
     pageCount: ocrResult.pageCount || 1,
+    processingMs: ocrResult.processingMs || null,
     hasBackSide: Boolean(docRow.back_stored_name),
+    hasEnhancedPreview: Array.isArray(ocrResult.enhancedPreviewFiles) && ocrResult.enhancedPreviewFiles.length > 0,
+    enhancedPreviewPages: (ocrResult.enhancedPreviewFiles || []).map((f) => ({
+      page: f.page,
+      side: f.side,
+      filename: f.filename
+    })),
     engineUsed: ocrResult.engineUsed,
     variantUsed: ocrResult.variantUsed,
+    appliedTechniques: ocrResult.appliedTechniques || [],
+    engineComparison: ocrResult.engineComparison || null,
+    documentDetection: ocrResult.documentDetection || null,
     qualityMetrics: ocrResult.quality,
+    layout: ocrResult.layout || null,
     visualFeatures: ocrResult.visualFeatures || null,
     forensics: ocrResult.forensics || null,
     attempts: ocrResult.attempts,
     fields: metadataResult.fields,
     fieldsMap: metadataResult.fieldsMap,
-    extractedLines: (ocrResult.lines || []).slice(0, 120).map((l) => ({
+    extractedLines: (ocrResult.lines || []).slice(0, 150).map((l) => ({
       text: String(l.text || '').trim(),
       confidence: Number(Number(l.confidence || 0).toFixed(2)),
+      box: l.box || null,
       page: l.page || 1,
       side: l.side || 'front'
     }))
@@ -564,16 +605,14 @@ async function processDocumentScreening(documentId, actorUserId) {
   }
 }
 
-async function drainQueue() {
-  if (isWorkerRunning) return;
-  isWorkerRunning = true;
-
+async function runWorkerLoop() {
+  activeWorkers += 1;
   try {
     while (jobQueue.length > 0) {
       const task = jobQueue.shift();
+      if (!task) break;
       try {
-        // Brief async yield so upload response returns immediately with status "processing"
-        await new Promise((r) => setTimeout(r, 150));
+        await new Promise((r) => setTimeout(r, 80));
         await processDocumentScreening(task.documentId, task.actorUserId);
       } catch (err) {
         console.error('[Screening Worker Error]:', err?.message || err);
@@ -581,7 +620,16 @@ async function drainQueue() {
       }
     }
   } finally {
-    isWorkerRunning = false;
+    activeWorkers -= 1;
+    if (jobQueue.length > 0 && activeWorkers < MAX_CONCURRENCY) {
+      setImmediate(() => runWorkerLoop());
+    }
+  }
+}
+
+function drainQueue() {
+  while (jobQueue.length > 0 && activeWorkers < MAX_CONCURRENCY) {
+    runWorkerLoop();
   }
 }
 

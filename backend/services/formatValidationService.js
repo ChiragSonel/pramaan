@@ -564,6 +564,30 @@ function getSpecForDocument(category, documentType) {
       headerKeywords: ['permit', 'fitness', 'rto', 'vehicle'],
       supportsQr: true,
       supportsMrz: false
+    },
+    'Resume / CV': {
+      reference: 'Standard Professional Resume / CV Structure',
+      requiredFields: ['fullName', 'email'],
+      optionalFields: ['phoneNumber', 'skills', 'qualifications', 'experience', 'address'],
+      headerKeywords: ['experience', 'education', 'skills', 'resume', 'curriculum vitae', 'summary'],
+      supportsQr: false,
+      supportsMrz: false
+    },
+    'Experience Letter': {
+      reference: 'Employer Experience / Relieving Letter Structure',
+      requiredFields: ['fullName', 'organizationName', 'designation'],
+      optionalFields: ['joiningDate', 'issueDate', 'experience', 'documentNumber', 'issuingAuthority'],
+      headerKeywords: ['experience', 'relieving', 'certify', 'designation', 'worked', 'employed'],
+      supportsQr: false,
+      supportsMrz: false
+    },
+    'Application Form': {
+      reference: 'Standard Registration / Application Form Structure',
+      requiredFields: ['fullName'],
+      optionalFields: ['documentNumber', 'dateOfBirth', 'email', 'phoneNumber', 'address', 'appliedFor', 'issueDate'],
+      headerKeywords: ['application', 'form', 'applicant', 'declaration'],
+      supportsQr: false,
+      supportsMrz: false
     }
   };
 
@@ -714,7 +738,7 @@ export function runOfficialFormatValidation({
   // 3. Date format & timeline consistency checks
   const today = new Date();
   const parsedDates = {};
-  for (const dateKey of ['dateOfBirth', 'issueDate', 'expiryDate', 'documentDate', 'effectiveDate', 'invoiceDate', 'dueDate']) {
+  for (const dateKey of ['dateOfBirth', 'issueDate', 'expiryDate', 'documentDate', 'effectiveDate', 'invoiceDate', 'dueDate', 'joiningDate']) {
     const f = fieldsMap[dateKey];
     if (!f?.value) continue;
     const parsed = parseFlexibleDate(f.value);
@@ -742,6 +766,10 @@ export function runOfficialFormatValidation({
     layoutIssues.push('Issue Date precedes the holder Date of Birth.');
     score -= 22;
   }
+  if (parsedDates.joiningDate?.dateObj && parsedDates.issueDate?.dateObj && parsedDates.issueDate.dateObj < parsedDates.joiningDate.dateObj) {
+    layoutIssues.push('Relieving / Issue Date is earlier than Joining Date.');
+    score -= 22;
+  }
   if (parsedDates.issueDate?.dateObj && parsedDates.expiryDate?.dateObj && parsedDates.expiryDate.dateObj < parsedDates.issueDate.dateObj) {
     layoutIssues.push('Expiry Date is earlier than Issue Date.');
     score -= 25;
@@ -753,6 +781,35 @@ export function runOfficialFormatValidation({
   if (parsedDates.expiryDate?.dateObj && parsedDates.expiryDate.dateObj < today) {
     layoutIssues.push(`Document validity expired on ${fieldsMap.expiryDate.value}.`);
     score -= 18;
+  }
+
+  // 3B. Contact & PIN Code syntax validation
+  if (fieldsMap.email?.value && !/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(String(fieldsMap.email.value).trim())) {
+    invalidFormatFields.push({
+      field: 'Email Address',
+      value: fieldsMap.email.value,
+      reason: 'Email address syntax appears malformed.'
+    });
+    score -= 12;
+  }
+  if (fieldsMap.phoneNumber?.value) {
+    const digits = String(fieldsMap.phoneNumber.value).replace(/\D/g, '');
+    if (digits.length < 10 || digits.length > 15) {
+      invalidFormatFields.push({
+        field: 'Phone Number',
+        value: fieldsMap.phoneNumber.value,
+        reason: 'Phone number should contain 10 to 15 digits.'
+      });
+      score -= 10;
+    }
+  }
+  if (fieldsMap.pinCode?.value && !/^[1-9]\d{5}$/.test(String(fieldsMap.pinCode.value).trim())) {
+    invalidFormatFields.push({
+      field: 'PIN Code',
+      value: fieldsMap.pinCode.value,
+      reason: 'Indian postal PIN code must be 6 digits not starting with 0.'
+    });
+    score -= 10;
   }
 
   // 4. Financial / Educational numeric consistency
@@ -871,16 +928,65 @@ export function runOfficialFormatValidation({
   }
   if (checkNotes.length > 0) summaryParts.push(checkNotes.join(' '));
 
+  // Build per-field validation & calibrated confidence map
+  const invalidLabels = new Set(invalidFormatFields.map((x) => String(x.field || '').toLowerCase()));
+  const fieldValidations = {};
+  const qualityScore = Number(ocrResult?.quality?.qualityScore ?? 85);
+  const qualityPenalty = qualityScore < 60 ? 0.08 : qualityScore < 75 ? 0.04 : 0;
+
+  for (const f of fields) {
+    const lblLower = String(f.label || f.key || '').toLowerCase();
+    const keyLower = String(f.key || '').toLowerCase();
+    let vStatus = 'valid';
+    let vReason = 'Format and OCR confidence passed.';
+    let calConf = f.confidence ?? null;
+
+    if (!f.value) {
+      vStatus = 'missing';
+      vReason = 'Field not detected in document.';
+    } else if (invalidLabels.has(lblLower) || invalidLabels.has(keyLower)) {
+      vStatus = 'invalid_format';
+      const invObj = invalidFormatFields.find(
+        (x) => String(x.field || '').toLowerCase() === lblLower || String(x.field || '').toLowerCase() === keyLower
+      );
+      vReason = invObj?.reason || 'Failed format validation.';
+      if (calConf !== null) calConf = Number(Math.max(0.15, calConf - 0.25).toFixed(2));
+    } else if (f.uncertain || f.status === 'low_confidence') {
+      vStatus = 'uncertain';
+      vReason = 'Low OCR confidence — manual verification recommended.';
+      if (calConf !== null) calConf = Number(Math.max(0.1, calConf - qualityPenalty).toFixed(2));
+    } else if (calConf !== null) {
+      calConf = Number(Math.max(0.1, Math.min(0.99, calConf - qualityPenalty)).toFixed(2));
+    }
+
+    fieldValidations[f.key] = {
+      status: vStatus,
+      reason: vReason,
+      calibratedConfidence: calConf
+    };
+  }
+
+  // Calibrated overall document confidence combining OCR clarity, format compliance, and image quality
+  const calibratedConfidence = Math.max(
+    10,
+    Math.min(
+      99,
+      Math.round(score * 0.55 + (ocrConfidence || 70) * 0.30 + qualityScore * 0.15)
+    )
+  );
+
   return {
     status,
     formatRiskLevel,
     confidenceScore: score,
+    calibratedConfidence,
     documentCategory: category,
     documentType,
     specificationReference: spec.reference,
     missingFields,
     invalidFormatFields,
     layoutIssues,
+    fieldValidations,
     qrMrzValidation: {
       qr: qrData,
       mrz: mrzCheck
