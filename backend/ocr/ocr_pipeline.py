@@ -39,7 +39,7 @@ def get_rapidocr():
             params={
                 "EngineConfig.onnxruntime.intra_op_num_threads": 2,
                 "EngineConfig.onnxruntime.inter_op_num_threads": 1,
-                "Global.max_side_len": 2400,
+                "Global.max_side_len": 1650,
                 "Global.log_level": "error",
             }
         )
@@ -256,8 +256,14 @@ def run_rapidocr_on_image(img, page_num=1):
     engine = get_rapidocr()
     res = engine(img)
     raw_items = []
+    raw_box_geoms = []
+    spurious_count = 0
     if res and res.txts and res.boxes is not None and res.scores is not None:
         for poly, txt, score in zip(res.boxes, res.txts, res.scores):
+            bbox = poly_to_bbox(poly)
+            raw_box_geoms.append(bbox)
+            if _SPURIOUS_SCRIPT_RE.search(str(txt or "")):
+                spurious_count += 1
             cleaned_txt = _clean_rapidocr_token(txt, score)
             if not cleaned_txt:
                 continue
@@ -265,7 +271,7 @@ def run_rapidocr_on_image(img, page_num=1):
                 {
                     "text": cleaned_txt,
                     "confidence": float(score),
-                    "box": poly_to_bbox(poly),
+                    "box": bbox,
                 }
             )
     lines, boxes = group_boxes_to_lines(raw_items, page_num=page_num, img_width=int(img.shape[1]))
@@ -277,6 +283,8 @@ def run_rapidocr_on_image(img, page_num=1):
         "avgConfidence": avg_conf,
         "lines": lines,
         "boxes": boxes,
+        "rawBoxGeoms": raw_box_geoms,
+        "spuriousCount": spurious_count,
         "shape": [int(img.shape[0]), int(img.shape[1])],
     }
 
@@ -319,13 +327,15 @@ def check_upright_score(img, boxes):
         return 0.0
     h_img, w_img = img.shape[:2]
     crops = []
+    def _rect(b):
+        return b["box"] if isinstance(b, dict) else b
     sorted_boxes = sorted(
         boxes,
-        key=lambda b: (b["box"][2] - b["box"][0]) * max(1, b["box"][3] - b["box"][1]),
+        key=lambda b: (_rect(b)[2] - _rect(b)[0]) * max(1, _rect(b)[3] - _rect(b)[1]),
         reverse=True,
     )
     for b in sorted_boxes[:8]:
-        x1, y1, x2, y2 = b["box"]
+        x1, y1, x2, y2 = _rect(b)
         bw, bh = x2 - x1, y2 - y1
         if bw < 20 or bh < 8 or bh > bw * 1.1:
             continue
@@ -381,9 +391,10 @@ def inspect_qr_codes(img):
         return {"detected": False, "decoded": False, "format": "NONE", "parsedFields": {}}
 
     detector = cv2.QRCodeDetector()
-    candidates = [img]
     h, w = img.shape[:2]
-    if max(h, w) < 1200:
+    base_img = _downscale_for_probe(img, 1200) if max(h, w) > 1400 else img
+    candidates = [base_img]
+    if max(h, w) < 900:
         candidates.append(cv2.resize(img, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC))
 
     any_detected = False
@@ -1007,32 +1018,44 @@ def _downscale_for_probe(img, max_edge=1200):
 
 def detect_best_orientation(img):
     """Detects 90/180/270-degree orientation using box geometry + RapidOCR cls upright score."""
-    probe_src = _downscale_for_probe(img, 1200)
+    probe_src = _downscale_for_probe(img, 768)
     base_res = run_rapidocr_on_image(probe_src, page_num=1)
     probe_img = probe_src
-    if len(base_res["boxes"]) < 4:
+    raw_geoms = base_res.get("rawBoxGeoms") or [b["box"] for b in base_res["boxes"]]
+    if len(raw_geoms) < 4:
+        if len(raw_geoms) == 0:
+            doc_det = detect_document_presence(probe_src)
+            if not doc_det.get("isReadableDocument"):
+                return img, 0, base_res
         boosted = enhance_dull_and_low_quality(probe_src)
         boosted_res = run_rapidocr_on_image(boosted, page_num=1)
-        if len(boosted_res["boxes"]) > len(base_res["boxes"]):
+        boosted_geoms = boosted_res.get("rawBoxGeoms") or [b["box"] for b in boosted_res["boxes"]]
+        if len(boosted_geoms) > len(raw_geoms) or len(boosted_res["boxes"]) > len(base_res["boxes"]):
             base_res = boosted_res
             probe_img = boosted
+            raw_geoms = boosted_geoms
 
     boxes = base_res["boxes"]
 
     vertical_count = 0
     multi_char_boxes = 0
-    for b in boxes:
-        x1, y1, x2, y2 = b["box"]
+    for bx in raw_geoms:
+        x1, y1, x2, y2 = bx
         bw, bh = x2 - x1, y2 - y1
-        if len(b["text"].strip()) >= 2:
+        if max(bw, bh) >= 18:
             multi_char_boxes += 1
             if bh > bw * 1.25:
                 vertical_count += 1
 
     is_vertical = multi_char_boxes >= 2 and (vertical_count / max(1, multi_char_boxes)) >= 0.45
-    upright_0 = check_upright_score(probe_img, boxes) if not is_vertical else -1.0
+    cls_targets = boxes if len(boxes) >= 3 else raw_geoms
+    upright_0 = check_upright_score(probe_img, cls_targets) if not is_vertical else -1.0
 
-    if not is_vertical and len(boxes) >= 5 and upright_0 >= 0.35 and base_res["avgConfidence"] >= 0.84:
+    if not is_vertical and (
+        ((len(boxes) >= 5 and upright_0 >= 0.35) or (len(boxes) >= 3 and upright_0 >= 0.45))
+        and base_res["avgConfidence"] >= 0.84
+        or (len(raw_geoms) >= 4 and upright_0 >= 0.45 and base_res.get("spuriousCount", 0) >= 2)
+    ):
         return img, 0, base_res
 
     candidate_angles = (
@@ -1188,7 +1211,7 @@ def recover_weak_text_regions(img, best_attempt, page_num=1):
     engine = get_rapidocr()
     recovered_count = 0
 
-    for idx in weak_indices[:12]:
+    for idx in weak_indices[:5]:
         b = boxes[idx]
         x1, y1, x2, y2 = b["box"]
         pad_x = max(10, int((x2 - x1) * 0.14))
@@ -1207,10 +1230,13 @@ def recover_weak_text_regions(img, best_attempt, page_num=1):
             l_c = cv2.addWeighted(l_c, 1.4, g, -0.4, 0)
             up = cv2.cvtColor(cv2.merge([l_c, a_c, b_c]), cv2.COLOR_LAB2BGR)
 
-        candidates = [engine(up), engine(boost_document_text(up)), engine(adaptive_binarize(up))]
+        old_txt = str(b.get("text") or "").strip()
+        old_conf = float(b.get("confidence") or 0.0)
         best_joined = ""
         best_avg_s = 0.0
-        for res in candidates:
+
+        def _eval_cand(res):
+            nonlocal best_joined, best_avg_s
             if res and res.txts and res.scores is not None:
                 joined = " ".join(
                     _clean_rapidocr_token(t, s) for t, s in zip(res.txts, res.scores) if _clean_rapidocr_token(t, s)
@@ -1220,13 +1246,17 @@ def recover_weak_text_regions(img, best_attempt, page_num=1):
                     best_joined = joined
                     best_avg_s = avg_s
 
-        old_txt = str(b.get("text") or "").strip()
-        old_conf = float(b.get("confidence") or 0.0)
+        _eval_cand(engine(up))
+        if not (best_joined and best_avg_s >= max(0.84, old_conf + 0.08) and len(best_joined) >= len(old_txt)):
+            _eval_cand(engine(boost_document_text(up)))
+
         if best_joined and best_avg_s >= old_conf + 0.06 and len(best_joined) >= max(2, int(len(old_txt) * 0.75)):
             boxes[idx]["text"] = best_joined
             boxes[idx]["confidence"] = round(best_avg_s, 4)
             boxes[idx]["recovered"] = True
             recovered_count += 1
+        elif recovered_count == 0 and idx == weak_indices[1:2][0] if len(weak_indices) >= 2 else False:
+            break
 
     if recovered_count == 0:
         return best_attempt, 0
@@ -1261,7 +1291,8 @@ def recover_undecoded_ink_regions(img, best_attempt, page_num=1):
     engine = get_rapidocr()
     added_count = 0
 
-    for x1, y1, x2, y2 in rects[:12]:
+    empty_streak = 0
+    for x1, y1, x2, y2 in rects[:6]:
         pad_x = max(14, int((x2 - x1) * 0.12))
         pad_y = max(10, int((y2 - y1) * 0.35))
         cx1 = max(0, x1 - pad_x)
@@ -1292,6 +1323,15 @@ def recover_undecoded_ink_regions(img, best_attempt, page_num=1):
                     min(h, int(round(cy1 + bx[3] / scale))),
                 ]
                 cand_items.append((conf, cleaned, mapped_box))
+            if cand_items:
+                break
+
+        if not cand_items:
+            empty_streak += 1
+            if empty_streak >= 3:
+                break
+            continue
+        empty_streak = 0
 
         cand_items.sort(key=lambda item: item[0], reverse=True)
         for conf, cleaned, mapped_box in cand_items:
@@ -1363,15 +1403,47 @@ def process_image_array(img, page_num=1, temp_dir=None, skip_preproc=False):
             "layout": layout,
         }
 
-    # Bound working image resolution to 2400px long-edge so small card/table text remains legible
+    # Bound working image resolution to 1800px long-edge so small card/table text remains legible
     h_in, w_in = img.shape[:2]
-    if max(h_in, w_in) > 2400:
-        cap_scale = 2400.0 / float(max(h_in, w_in))
+    if max(h_in, w_in) > 1800:
+        cap_scale = 1800.0 / float(max(h_in, w_in))
         img = cv2.resize(
             img,
             (max(1, int(round(w_in * cap_scale))), max(1, int(round(h_in * cap_scale)))),
             interpolation=cv2.INTER_AREA,
         )
+        h_in, w_in = img.shape[:2]
+
+    # Fast exit for completely blank/uniform images before running orientation OCR
+    gray_in = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    if float(np.std(gray_in)) < 5.0:
+        doc_detection = detect_document_presence(img)
+        quality = {**assess_image_quality(img), "orientationRotationDeg": 0, "isRotated": False}
+        empty_best = {
+            "engine": "paddleocr_rapidocr",
+            "variant": "raw_oriented",
+            "text": "",
+            "avgConfidence": 0.0,
+            "lines": [],
+            "boxes": [],
+            "reliability": 0.0,
+        }
+        return {
+            "documentDetection": doc_detection,
+            "best": empty_best,
+            "originalOcrText": "",
+            "recoveredTokensCount": 0,
+            "uncertainTokens": [],
+            "attempts": [empty_best],
+            "quality": quality,
+            "appliedTechniques": [],
+            "rotationDeg": 0,
+            "hasUndecodedRegions": False,
+            "bestImagePath": None,
+            "visualFeatures": extract_visual_layout_features(img, [], [], None),
+            "layout": {"columnCount": 1, "headings": [], "subheadings": [], "headers": [], "footers": [], "paragraphsCount": 0, "tables": [], "keyValuePairs": [], "checkboxes": [], "textStyle": "printed"},
+            "forensics": {"qr": {"detected": False, "decoded": False, "format": "NONE", "parsedFields": {}}, "tampering": analyze_visual_tampering(img, [], quality, [], page_num)},
+        }
 
     oriented_img, rot_deg, orient_res = detect_best_orientation(img)
     geom = prepare_document_geometry(oriented_img)
@@ -1437,11 +1509,35 @@ def process_image_array(img, page_num=1, temp_dir=None, skip_preproc=False):
     best_variant_img = None
     original_ocr_text = None
 
+    can_reuse_orient = (
+        rot_deg == 0
+        and max(h_in, w_in) <= 768
+        and not quality.get("perspectiveCorrected")
+        and abs(float(quality.get("skewAngleDeg", 0))) < 0.6
+        and float(quality.get("upscaleFactor", 1.0)) <= 1.05
+        and len(orient_res.get("boxes") or []) > 0
+    )
+
+    is_non_latin_script = False
+    is_sharp_well_lit = (
+        not quality.get("isBlurry")
+        and not quality.get("isLowLight")
+        and not quality.get("hasShadows")
+        and quality.get("blurScore", 0) >= 120.0
+    )
     for idx, v_name in enumerate(order):
         v_img = render_variant(v_name, deskewed_img, upscaled_img)
         if best_variant_img is None:
             best_variant_img = v_img
-        res = run_rapidocr_on_image(v_img, page_num=page_num)
+        if can_reuse_orient and v_name in ("raw_oriented", "deskewed_upscaled"):
+            res = dict(orient_res)
+            if page_num != 1:
+                for l in res.get("lines") or []:
+                    l["page"] = page_num
+                for b in res.get("boxes") or []:
+                    b["page"] = page_num
+        else:
+            res = run_rapidocr_on_image(v_img, page_num=page_num)
         res["variant"] = v_name
         rel = score_attempt_reliability(res)
         res["reliability"] = rel
@@ -1454,21 +1550,40 @@ def process_image_array(img, page_num=1, temp_dir=None, skip_preproc=False):
             best_attempt = res
             best_variant_img = v_img
 
+        if (
+            (res.get("spuriousCount", 0) >= 2 or (res.get("spuriousCount", 0) >= 1 and len(res.get("boxes") or []) <= 5))
+            and quality.get("blurScore", 0) >= 100.0
+            and not quality.get("isLowLight")
+            and not quality.get("hasShadows")
+        ):
+            is_non_latin_script = True
+            break
+
         word_count = len(re.findall(r"[A-Za-z0-9\u0900-\u097F]{2,}", res["text"]))
+        best_words_so_far = len(re.findall(r"[A-Za-z0-9\u0900-\u097F]{2,}", best_attempt["text"]))
         has_missed_ink = count_undecoded_ink_regions(v_img, res.get("boxes") or [])
-        if idx == 0 and is_crisp_digital and res["avgConfidence"] >= 0.91 and word_count >= 18 and not has_missed_ink:
+        if idx == 0 and res["avgConfidence"] >= 0.90 and word_count >= 6 and not has_missed_ink:
             break
-        if is_degraded and idx >= 2 and best_attempt["avgConfidence"] >= 0.95 and word_count >= 20 and not has_missed_ink:
+        if idx >= 1 and best_attempt["avgConfidence"] >= 0.89 and best_words_so_far >= 8 and not has_missed_ink:
             break
-        if not is_degraded and idx >= 1 and best_attempt["avgConfidence"] >= 0.945 and word_count >= 18 and not has_missed_ink:
+        if is_sharp_well_lit and idx >= 1 and has_missed_ink and best_words_so_far < 12:
+            # Crisp well-lit document still leaving undecoded ink after raw + text_boosted -> hand off to Tesseract eng+hin
+            is_non_latin_script = True
             break
 
     # If text is still sparse or ink regions remain undecoded, try text_boosted / super_resolved recovery passes
     tried_variants = {a["variant"] for a in attempts}
-    if best_attempt and best_variant_img is not None:
+    if best_attempt and best_variant_img is not None and not is_non_latin_script:
         best_words = len(re.findall(r"[A-Za-z0-9\u0900-\u097F]{2,}", best_attempt["text"]))
-        if best_words < 16 or count_undecoded_ink_regions(best_variant_img, best_attempt.get("boxes") or []):
-            for extra_v in ("text_boosted", "super_resolved", "adaptive_binarized"):
+        needs_sparse_recovery = best_words < 8 or (best_words < 12 and best_attempt["avgConfidence"] < 0.86)
+        has_missed = count_undecoded_ink_regions(best_variant_img, best_attempt.get("boxes") or [])
+        if needs_sparse_recovery or has_missed:
+            extra_candidates = (
+                ("text_boosted", "super_resolved", "adaptive_binarized")
+                if needs_sparse_recovery or best_attempt["avgConfidence"] < 0.88
+                else ("text_boosted",)
+            )
+            for extra_v in extra_candidates:
                 if extra_v in tried_variants:
                     continue
                 v_img = render_variant(extra_v, deskewed_img, upscaled_img)
@@ -1493,12 +1608,15 @@ def process_image_array(img, page_num=1, temp_dir=None, skip_preproc=False):
     # Region-level crop recovery for low-confidence text boxes and missed dark-ink text bands
     recovered_tokens_count = 0
     if best_attempt and best_variant_img is not None:
-        best_attempt, weak_rec = recover_weak_text_regions(
-            best_variant_img, best_attempt, page_num=page_num
-        )
-        best_attempt, ink_rec = recover_undecoded_ink_regions(
-            best_variant_img, best_attempt, page_num=page_num
-        )
+        weak_rec = 0
+        ink_rec = 0
+        if not is_non_latin_script:
+            best_attempt, weak_rec = recover_weak_text_regions(
+                best_variant_img, best_attempt, page_num=page_num
+            )
+            best_attempt, ink_rec = recover_undecoded_ink_regions(
+                best_variant_img, best_attempt, page_num=page_num
+            )
         recovered_tokens_count = weak_rec + ink_rec
         best_attempt = _apply_column_reading_order(
             best_attempt, int(best_variant_img.shape[1]), page_num=page_num
@@ -1511,7 +1629,7 @@ def process_image_array(img, page_num=1, temp_dir=None, skip_preproc=False):
         if float(b.get("confidence", 1.0)) < 0.72
     ]
 
-    has_undecoded = count_undecoded_ink_regions(best_variant_img, best_attempt["boxes"])
+    has_undecoded = bool(is_non_latin_script or count_undecoded_ink_regions(best_variant_img, best_attempt["boxes"]))
     qr_info = inspect_qr_codes(deskewed_img)
     box_scale = (
         float(best_variant_img.shape[1]) / max(1.0, float(deskewed_img.shape[1]))
@@ -1734,7 +1852,7 @@ def run_ocr_pipeline(input_path, temp_dir=None, skip_preproc=False):
                     }
                 )
             else:
-                pix = page.get_pixmap(dpi=240, alpha=False)
+                pix = page.get_pixmap(dpi=190, alpha=False)
                 img_arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
                 bgr_img = cv2.cvtColor(img_arr, cv2.COLOR_RGB2BGR)
                 page_res = process_image_array(bgr_img, page_num=page_num, temp_dir=temp_dir, skip_preproc=skip_preproc)

@@ -248,6 +248,10 @@ class TesseractWorkerPool {
 
 const tesseractPool = new TesseractWorkerPool();
 
+export function warmUpOcrWorkers() {
+  return pythonDaemon.ensureStarted().catch(() => {});
+}
+
 export async function shutdownOcrWorkers() {
   await Promise.all([pythonDaemon.shutdown(), tesseractPool.shutdown()]);
 }
@@ -665,21 +669,22 @@ export async function runEnhancedOcr(filePath, mimeType, options = {}) {
     }
 
     if (primaryResult && primaryResult.ok) {
-      const hasWeakLine = (primaryResult.boxes || []).some((b) => Number(b.confidence) < 0.76);
+      const hasWeakLine = (primaryResult.boxes || []).some((b) => Number(b.confidence) < 0.74);
       const wordCount = (primaryResult.text || '').split(/\s+/).filter(Boolean).length;
       const qFlags = primaryResult.quality || {};
+      const avgConf = Number(primaryResult.avgConfidence || 0);
       const degradedWithSparseOrSoftOcr =
-        (qFlags.isBlurry || qFlags.isLowRes || qFlags.hasFadedText || qFlags.hasShadows) &&
-        (wordCount < 24 || Number(primaryResult.avgConfidence || 0) < 0.92);
+        (qFlags.isBlurry || qFlags.hasFadedText || qFlags.hasShadows || (qFlags.isLowRes && avgConf < 0.88)) &&
+        (wordCount < 14 || avgConf < 0.88);
       const needsSecondary =
         enableSecondary &&
         primaryResult.documentDetection?.isReadableDocument !== false &&
         Array.isArray(primaryResult.bestImagePaths) &&
         primaryResult.bestImagePaths.length > 0 &&
         (Boolean(primaryResult.hasUndecodedRegions) ||
-          Number(primaryResult.avgConfidence || 0) < 0.86 ||
-          hasWeakLine ||
-          wordCount < 12 ||
+          avgConf < 0.85 ||
+          (hasWeakLine && avgConf < 0.92) ||
+          wordCount < 10 ||
           degradedWithSparseOrSoftOcr);
 
       let finalResult = {
@@ -1068,11 +1073,14 @@ export async function runDualSideOcr({
   backMimeType = null,
   options = {}
 }) {
-  const frontOcr = await runEnhancedOcr(frontPath, frontMimeType, { ...options, side: 'front' });
+  const [frontOcr, backOcr] = await Promise.all([
+    runEnhancedOcr(frontPath, frontMimeType, { ...options, side: 'front' }),
+    backPath ? runEnhancedOcr(backPath, backMimeType, { ...options, side: 'back' }) : Promise.resolve(null)
+  ]);
   const frontLines = tagSideItems(frontOcr.lines, 'front', 0);
   const frontBoxes = tagSideItems(frontOcr.boxes, 'front', 0);
 
-  if (!backPath) {
+  if (!backPath || !backOcr) {
     return {
       ...frontOcr,
       lines: frontLines,
@@ -1088,7 +1096,6 @@ export async function runDualSideOcr({
     };
   }
 
-  const backOcr = await runEnhancedOcr(backPath, backMimeType, { ...options, side: 'back' });
   const frontPages = Math.max(1, Number(frontOcr.pageCount || 1));
   const backLines = tagSideItems(backOcr.lines, 'back', frontPages);
   const backBoxes = tagSideItems(backOcr.boxes, 'back', frontPages);

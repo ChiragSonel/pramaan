@@ -614,7 +614,6 @@ async function runWorkerLoop() {
       const task = jobQueue.shift();
       if (!task) break;
       try {
-        await new Promise((r) => setTimeout(r, 80));
         await processDocumentScreening(task.documentId, task.actorUserId);
       } catch (err) {
         console.error('[Screening Worker Error]:', err?.message || err);

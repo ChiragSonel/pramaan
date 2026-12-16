@@ -423,6 +423,10 @@ def detect_and_warp_document(img):
 def estimate_skew_angle(img):
     """Estimates dominant text line tilt angle in degrees (-25 to +25)."""
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    h0, w0 = gray.shape[:2]
+    if max(h0, w0) > 900:
+        s = 900.0 / float(max(h0, w0))
+        gray = cv2.resize(gray, (max(32, int(round(w0 * s))), max(32, int(round(h0 * s)))), interpolation=cv2.INTER_AREA)
     bg = cv2.medianBlur(gray, 25)
     diff = 255 - cv2.absdiff(gray, bg) if np.mean(gray) > 127 else gray
     inv = cv2.bitwise_not(diff)
@@ -493,7 +497,7 @@ def rotate_image_bound(img, angle_deg):
     )
 
 
-def upscale_for_small_text(img, min_short_edge=1300, max_long_edge=2400):
+def upscale_for_small_text(img, min_short_edge=850, max_long_edge=1650):
     """Upscales low-resolution or small-print images cleanly while bounding memory."""
     h, w = img.shape[:2]
     short_edge = min(h, w)
@@ -519,10 +523,10 @@ def super_resolve_text(img):
     h, w = img.shape[:2]
     short_edge = min(h, w)
     long_edge = max(h, w)
-    if short_edge < 1350 and long_edge < 2400:
-        scale = min(2.2, 1450.0 / max(1, short_edge))
-        if long_edge * scale > 2400:
-            scale = 2400.0 / max(1, long_edge)
+    if short_edge < 960 and long_edge < 1650:
+        scale = min(2.2, 1050.0 / max(1, short_edge))
+        if long_edge * scale > 1650:
+            scale = 1650.0 / max(1, long_edge)
         if scale > 1.1:
             img = cv2.resize(
                 img,
@@ -545,11 +549,7 @@ def super_resolve_text(img):
 def denoise_and_clean_artifacts(img):
     """Cleans JPEG ringing and camera sensor noise while preserving character strokes."""
     bgr = img if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-    h, w = bgr.shape[:2]
-    if max(h, w) <= 3000:
-        denoised = cv2.fastNlMeansDenoisingColored(bgr, None, 5, 5, 7, 17)
-    else:
-        denoised = cv2.bilateralFilter(bgr, 5, 30, 30)
+    denoised = cv2.bilateralFilter(bgr, 5, 28, 28)
 
     lab = cv2.cvtColor(denoised, cv2.COLOR_BGR2LAB)
     l_chan, a_chan, b_chan = cv2.split(lab)
@@ -652,11 +652,8 @@ def enhance_dull_and_low_quality(img):
 
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     l_enhanced = clahe.apply(l_stretched)
+    l_enhanced = cv2.bilateralFilter(l_enhanced, 5, 20, 20)
     merged = cv2.cvtColor(cv2.merge([l_enhanced, a_chan, b_chan]), cv2.COLOR_LAB2BGR)
-
-    h_img, w_img = merged.shape[:2]
-    if max(h_img, w_img) <= 3200:
-        merged = cv2.fastNlMeansDenoisingColored(merged, None, 4, 4, 7, 15)
 
     gaussian = cv2.GaussianBlur(merged, (0, 0), 1.0)
     return cv2.addWeighted(merged, 1.32, gaussian, -0.32, 0)
@@ -798,23 +795,26 @@ def select_targeted_variants(quality):
     selected = []
     if quality.get("isBlurry"):
         selected.append("deblurred")
-    if quality.get("isLowRes"):
-        selected.append("super_resolved")
     if quality.get("hasShadows"):
         selected.append("shadow_contrast")
-    if quality.get("isOverexposed"):
-        selected.append("glare_corrected")
-    if quality.get("isLowLight") or quality.get("isLowContrast") or quality.get("isDull"):
+    if quality.get("isLowLight"):
         selected.append("dull_enhanced")
     if quality.get("hasFadedText") or quality.get("hasComplexBackground"):
         selected.append("text_boosted")
         selected.append("faded_grayscale")
     if quality.get("hasNoiseOrArtifacts"):
         selected.append("denoised")
+    if quality.get("isLowRes"):
+        selected.append("deskewed_upscaled")
+        selected.append("super_resolved")
+    if quality.get("isOverexposed") and not quality.get("isLowLight"):
+        selected.append("glare_corrected")
+    if quality.get("isLowContrast") or quality.get("isDull"):
+        selected.append("dull_enhanced")
 
-    # Always include text-isolation, upscaled, and adaptive fallbacks for full text recovery
-    selected.extend(["text_boosted", "deskewed_upscaled", "adaptive_binarized"])
-    return list(dict.fromkeys(selected))
+    # Always include clean upscaled, text-isolation, and adaptive fallbacks for full text recovery
+    selected.extend(["deskewed_upscaled", "text_boosted", "adaptive_binarized"])
+    return list(dict.fromkeys(selected))[:5]
 
 
 def prepare_document_geometry(img):
