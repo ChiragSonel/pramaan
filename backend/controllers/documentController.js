@@ -11,6 +11,7 @@ import { writeAuditLog } from '../services/auditService.js';
 import { createNotification } from '../services/notificationService.js';
 import { enqueueScreening } from '../services/screeningService.js';
 import { renderPdfPagePreview, mergeFilesIntoPdf } from '../services/ocrService.js';
+import { streamDocumentReportPdf } from '../services/reportService.js';
 
 function getDocumentWithDetails(docId) {
   const docRow = db
@@ -437,6 +438,76 @@ export async function downloadDocument(req, res, next) {
     });
 
     res.download(filePath, targetOriginal);
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function resolveSnapshotBuffer(filePath, mimeType, enhancedPreviewPath) {
+  const fallbackBuffer = enhancedPreviewPath
+    ? await fs.readFile(enhancedPreviewPath).catch(() => null)
+    : null;
+
+  let primaryBuffer = null;
+  if (mimeType === 'image/jpeg' || mimeType === 'image/png') {
+    primaryBuffer = await fs.readFile(filePath).catch(() => null);
+  } else if (mimeType === 'application/pdf') {
+    try {
+      const rendered = await renderPdfPagePreview(filePath, 1);
+      primaryBuffer = rendered?.buffer || null;
+    } catch {
+      primaryBuffer = null;
+    }
+  }
+
+  return { primaryBuffer, fallbackBuffer };
+}
+
+export async function downloadDocumentReport(req, res, next) {
+  try {
+    const docRow = db.prepare('SELECT * FROM documents WHERE id = ?').get(req.params.id);
+    if (!docRow) {
+      throw new AppError('Document not found', 404, 'DOCUMENT_NOT_FOUND');
+    }
+    if (!isPrivileged(req.user) && docRow.owner_id !== req.user.id) {
+      throw new AppError('You do not have permission to download this report', 403, 'FORBIDDEN');
+    }
+
+    const doc = getDocumentWithDetails(docRow.id);
+    const frontPath = path.join(UPLOADS_ROOT, docRow.stored_name);
+    const frontEnhancedPath = path.join(UPLOADS_ROOT, '_previews', docRow.id, 'enhanced_front_p1.png');
+    const frontSnaps = await resolveSnapshotBuffer(frontPath, docRow.mime_type, frontEnhancedPath);
+
+    let backSnapshotBuffer = null;
+    if (docRow.back_stored_name) {
+      const backPath = path.join(UPLOADS_ROOT, docRow.back_stored_name);
+      const backEnhancedPath = path.join(UPLOADS_ROOT, '_previews', docRow.id, 'enhanced_back_p1.png');
+      const backSnaps = await resolveSnapshotBuffer(
+        backPath,
+        docRow.back_mime_type || 'image/jpeg',
+        backEnhancedPath
+      );
+      backSnapshotBuffer = backSnaps.primaryBuffer || backSnaps.fallbackBuffer || null;
+    }
+
+    writeAuditLog({
+      userId: req.user.id,
+      action: 'REPORT_EXPORT',
+      targetType: 'document',
+      targetId: docRow.id,
+      metadata: {
+        originalName: docRow.original_name,
+        format: 'pdf',
+        scope: 'single_document'
+      }
+    });
+
+    return streamDocumentReportPdf(res, doc, {
+      snapshotBuffer: frontSnaps.primaryBuffer,
+      fallbackSnapshotBuffer: frontSnaps.fallbackBuffer,
+      backSnapshotBuffer,
+      actorName: req.user?.name || 'User'
+    });
   } catch (err) {
     next(err);
   }

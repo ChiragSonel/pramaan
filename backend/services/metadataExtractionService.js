@@ -23,7 +23,7 @@ const CATEGORY_MAP = new Set([
 const PLACEHOLDER_VALUES = new Set(['-', '--', 'n/a', 'na', 'none', 'null', 'not detected', 'unknown']);
 
 const KNOWN_STOP_LABEL_PATTERN =
-  /^(?:full\s+name|name|student\s+name|candidate(?:'s)?\s+name|employee\s+name|father(?:'s)?\s+name|mother(?:'s)?\s+name|s\/o|d\/o|w\/o|c\/o|s\/d\/w\s*of|dob|date\s+of\s+birth|gender|sex|document\s+n(?:o|umber)|id\s+n(?:o|umber)|aadhaar|pan|permanent\s+account\s+number|passport|address|issue\s+date|expiry\s+date|valid|roll\s+n(?:o|umber)|registration\s+n(?:o|umber)|institution|course|degree|marks|percentage|passing\s+year|invoice|seller|buyer|total|tax|account|bank|ifsc|opening|closing|basic|gross|net|designation|pay\s+period|phone|mobile|email|signature|verified\s+by\s+digilocker|digitally\s+signed|powered\s+by|digilocker|disclaimer|नाम|पिता\s+का\s+नाम|पता|जन्म\s+तिथि)\b/i;
+  /^(?:full\s+name|name|student\s+name|candidate(?:'s)?\s+name|employee\s+name|father(?:'s)?\s+name|mother(?:'s)?\s+name|s\/o|d\/o|w\/o|c\/o|s\/d\/w\s*of|dob|date\s+of\s+birth|place\s+of\s+birth|gender|sex|blood\s+group|organ\s+donor|document\s+n(?:o|umber)|id\s+n(?:o|umber)|aadhaar|pan|permanent\s+account\s+number|passport|address|issue\s+date|date\s+of\s+issue|date\s+of\s+first\s+issue|expiry\s+date|valid|validity|roll\s+n(?:o|umber)|registration\s+n(?:o|umber)|institution|course|degree|marks|percentage|passing\s+year|invoice|seller|buyer|total|tax|account|bank|ifsc|opening|closing|basic|gross|net|designation|pay\s+period|phone|mobile|email|signature|holder(?:'s)?\s+signature|remarks|verified\s+by\s+digilocker|digitally\s+signed|powered\s+by|digilocker|disclaimer|नाम|पिता\s+का\s+नाम|पता|जन्म\s+तिथि)\b/i;
 
 const ADDRESS_STOP_LABEL_PATTERN =
   /^(?:full\s+name|name|student\s+name|candidate(?:'s)?\s+name|employee\s+name|dob|date\s+of\s+birth|gender|sex|document\s+n(?:o|umber)|id\s+n(?:o|umber)|aadhaar|pan|permanent\s+account\s+number|passport|issue\s+date|expiry\s+date|valid|roll\s+n(?:o|umber)|registration\s+n(?:o|umber)|institution|course|degree|marks|percentage|passing\s+year|invoice|seller|buyer|total|tax|account|bank|ifsc|opening|closing|basic|gross|net|designation|pay\s+period|phone|mobile|email|signature|powered\s+by|verified\s+by\s+digilocker|digitally\s+signed|generated\s+on|download\s+date|digilocker|disclaimer|नाम|पता|जन्म\s+तिथि)\b/i;
@@ -63,8 +63,8 @@ function isMeaningfulValue(val) {
 function cleanValue(val) {
   if (!val) return null;
   const trimmed = String(val)
-    .replace(/^[\s:|\-–—]+/, '')
-    .replace(/[\s|]+$/, '')
+    .replace(/^[\s:|\-–—/]+/, '')
+    .replace(/[\s|/]+$/, '')
     .trim();
   return isMeaningfulValue(trimmed) ? trimmed : null;
 }
@@ -143,6 +143,10 @@ function matchesLabelToken(raw, bareLabelRegex, labels) {
   return false;
 }
 
+function isLabelColonText(str = '') {
+  return /[A-Za-z\u0900-\u097F]\s*:/.test(String(str || ''));
+}
+
 function cleanNextLineCandidate(raw = '') {
   let s = String(raw || '').trim();
   if (!s) return null;
@@ -160,18 +164,64 @@ function cleanNextLineCandidate(raw = '') {
   return cleanValue(s);
 }
 
+function isValidDateLikeValue(val) {
+  const cleaned = cleanValue(val);
+  if (!cleaned) return false;
+  if (KNOWN_STOP_LABEL_PATTERN.test(cleaned)) return false;
+  if (/\b(?:signature|validity|place\s+of\s+birth|blood\s+group|organ\s+donor)\b/i.test(cleaned)) return false;
+  return (
+    /\b\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{2,4}\b/.test(cleaned) ||
+    /\b(?:19|20)\d{2}[\/.\-]\d{1,2}[\/.\-]\d{1,2}\b/.test(cleaned) ||
+    /\b\d{1,2}\s+[A-Za-z]{3,9}[,\s\-]+(?:19|20)\d{2}\b/i.test(cleaned) ||
+    /^(?:19|20)\d{2}$/.test(cleaned.trim())
+  );
+}
+
 /**
  * Spatial label-value extractor leveraging bounding-box cells, horizontal alignment,
- * and single-column stacking to avoid mixing adjacent columns.
+ * and column-aware vertical stacking (below or side-by-side) to avoid mixing adjacent columns.
  */
 function extractSpatialLabeledField(ocrLines, textLines, labels, options = {}) {
   const { allowNextLine = true, valueValidator = null } = options;
   const labelPattern = labels.map(escapeRegex).join('|');
-  // Allow optional short bilingual prefix before "/" (e.g. "/Name", "f/Father's Name", "नाम / Name")
-  const bilingualPrefix = '(?:[A-Za-z\\u0900-\\u097F.\\s]{0,20}\\/\\s*)?';
+  // Allow optional short bilingual prefix before "/" or short list index (e.g. "71 NAME:", "/Name", "नाम / Name")
+  const bilingualPrefix = '(?:[A-Za-z0-9\\u0900-\\u097F.\\s]{0,20}\\/\\s*|\\d{1,3}[.)]?\\s+)?';
   const inlineRegex = new RegExp(`^${bilingualPrefix}(?:${labelPattern})\\s*(?:[:\\-–—]|is)\\s*(.+)$`, 'i');
   const bareLabelRegex = new RegExp(`^${bilingualPrefix}(?:${labelPattern})\\s*[:\\-–—]?$`, 'i');
-  const midLineRegex = new RegExp(`(?:^|[|\\t]|\\s{3,})${bilingualPrefix}(?:${labelPattern})\\s*[:\\-–—]\\s*([^|\\n]+)`, 'i');
+  const midLineRegex = new RegExp(`(?:^|[|\\t]|\\s{2,}|\\b\\d{1,3}\\s+)${bilingualPrefix}(?:${labelPattern})\\s*[:\\-–—]\\s*([^|\\n]+)`, 'i');
+
+  const isStopOrLabelText = (txt) => {
+    const t = String(txt || '').trim();
+    if (!t) return true;
+    if (KNOWN_STOP_LABEL_PATTERN.test(t)) return true;
+    if (matchesLabelToken(t, bareLabelRegex, labels)) return true;
+    return /^(?:[A-Za-z0-9\u0900-\u097F.\s]{0,16}\/\s*)?(?:signature|validity|valid\s*(?:upto|till)|place\s+of\s+birth|blood\s+group|organ\s+donor|remarks)\b/i.test(t);
+  };
+
+  const sanitizeInlineCandidate = (raw) => {
+    let candidate = cleanValue(raw);
+    if (!candidate) return null;
+    if (/[|]/.test(candidate)) {
+      candidate = cleanValue(candidate.split(/[|]/)[0]);
+    }
+    if (candidate && /\s{2,}[A-Za-z0-9\u0900-\u097F/]/.test(candidate)) {
+      const splitSegments = candidate.split(/\s{2,}/);
+      const kept = [splitSegments[0]];
+      for (let s = 1; s < splitSegments.length; s++) {
+        if (splitSegments[s].includes(':') || isStopOrLabelText(splitSegments[s])) break;
+        kept.push(splitSegments[s]);
+      }
+      candidate = cleanValue(kept.join(' '));
+    }
+    // Strip trailing stop-label fragments attached by single space (e.g. "16-08-2006 Blood Group: --")
+    candidate = cleanValue(
+      String(candidate || '').replace(
+        /\s+(?:[A-Za-z]{0,4}\/)?(?:blood\s+group|organ\s+donor|signature|validity(?:\s*\([a-z]+\))?|place\s+of\s+birth|sex|gender|dob|date\s+of\s+(?:birth|issue|first\s+issue))\b.*$/i,
+        ''
+      )
+    );
+    return candidate;
+  };
 
   if (Array.isArray(ocrLines) && ocrLines.length > 0) {
     // Pass 1A: Prefer explicit "Label: Value" / "Label - Value" across all rows first
@@ -183,10 +233,10 @@ function extractSpatialLabeledField(ocrLines, textLines, labels, options = {}) {
 
       for (const cell of cells) {
         const cellNorm = String(cell.text || '').replace(/([a-z])I(?=\b|\s|[:\-–—])/g, '$1l').trim();
-        const cellInline = cellNorm.match(inlineRegex);
+        const cellInline = cellNorm.match(inlineRegex) || cellNorm.match(midLineRegex);
         if (cellInline) {
-          const candidate = cleanValue(cellInline[1]);
-          if (candidate && (!valueValidator || valueValidator(candidate))) {
+          const candidate = sanitizeInlineCandidate(cellInline[1]);
+          if (candidate && !isStopOrLabelText(candidate) && (!valueValidator || valueValidator(candidate))) {
             return {
               value: candidate,
               confidence: toNormalizedConf(cell.confidence, lineConf),
@@ -200,17 +250,8 @@ function extractSpatialLabeledField(ocrLines, textLines, labels, options = {}) {
       const lineNorm = lineText.replace(/([a-z])I(?=\b|\s|[:\-–—])/g, '$1l');
       const inlineMatch = lineNorm.match(inlineRegex) || lineNorm.match(midLineRegex);
       if (inlineMatch) {
-        let candidate = cleanValue(inlineMatch[1]);
-        if (candidate && /\s{3,}[A-Za-z\u0900-\u097F]/.test(candidate)) {
-          const splitSegments = candidate.split(/\s{3,}/);
-          const kept = [splitSegments[0]];
-          for (let s = 1; s < splitSegments.length; s++) {
-            if (splitSegments[s].includes(':') || KNOWN_STOP_LABEL_PATTERN.test(splitSegments[s])) break;
-            kept.push(splitSegments[s]);
-          }
-          candidate = cleanValue(kept.join(' '));
-        }
-        if (candidate && (!valueValidator || valueValidator(candidate))) {
+        const candidate = sanitizeInlineCandidate(inlineMatch[1]);
+        if (candidate && !isStopOrLabelText(candidate) && (!valueValidator || valueValidator(candidate))) {
           return {
             value: candidate,
             confidence: lineConf,
@@ -221,7 +262,7 @@ function extractSpatialLabeledField(ocrLines, textLines, labels, options = {}) {
       }
     }
 
-    // Pass 1B: Spatial adjacent-cell (table row) & vertical column-stacking fallback
+    // Pass 1B: Spatial adjacent-cell (side-by-side) & vertical column-stacking (below) fallback
     for (let i = 0; i < ocrLines.length; i++) {
       const line = ocrLines[i];
       const lineText = String(line.text || '').trim();
@@ -232,7 +273,6 @@ function extractSpatialLabeledField(ocrLines, textLines, labels, options = {}) {
         for (let c = 0; c < cells.length; c++) {
           const cellTxt = String(cells[c].text || '').trim();
           const prevTxt = c > 0 ? String(cells[c - 1].text || '').trim() : '';
-          // Skip if previous word sits right next to it with normal word spacing (inside a heading/sentence)
           const labelBox = cells[c].box || [0, 0, 0, 0];
           const prevBox = c > 0 ? cells[c - 1].box || [0, 0, 0, 0] : null;
           const nextBox = c + 1 < cells.length ? cells[c + 1].box || [0, 0, 0, 0] : null;
@@ -244,48 +284,104 @@ function extractSpatialLabeledField(ocrLines, textLines, labels, options = {}) {
             !hasWideColumnGapToNext &&
             labelBox[0] - prevBox[2] <= Math.max(12, (labelBox[3] - labelBox[1]) * 0.75);
 
-          if (!isTightAfterPrev && matchesLabelToken(cellTxt, bareLabelRegex, labels) && c + 1 < cells.length) {
-            const valParts = [];
-            const valConfs = [];
-            let prevX2 = labelBox[2];
-            for (let k = c + 1; k < cells.length; k++) {
-              const nextCell = cells[k];
-              const nextTxt = String(nextCell.text || '').trim();
-              if (nextTxt.includes(':')) break;
-              if (valParts.length > 0 && nextCell.box && nextCell.box[0] - prevX2 > 85) {
-                break;
+          if (!isTightAfterPrev && matchesLabelToken(cellTxt, bareLabelRegex, labels)) {
+            // 1) Try immediate right-hand cell(s) on the same row
+            if (c + 1 < cells.length) {
+              const valParts = [];
+              const valConfs = [];
+              let prevX2 = labelBox[2];
+              const labelH = Math.max(10, labelBox[3] - labelBox[1]);
+              for (let k = c + 1; k < cells.length; k++) {
+                const nextCell = cells[k];
+                const nextTxt = String(nextCell.text || '').trim();
+                if (isLabelColonText(nextTxt) || isStopOrLabelText(nextTxt)) break;
+                const nb = nextCell.box;
+                // Skip rotated far-right margin text (e.g. vertical "Date of First Issue" stamp on DL)
+                if (nb && (nb[3] - nb[1]) > (nb[2] - nb[0]) * 2.0 && (nb[2] - nb[0]) < 65) {
+                  break;
+                }
+                const gapFromPrev = nb ? nb[0] - prevX2 : 0;
+                if (valParts.length === 0 && nb && gapFromPrev > Math.max(220, labelH * 5.5)) {
+                  break;
+                }
+                if (valParts.length > 0 && nb && gapFromPrev > 85) {
+                  break;
+                }
+                valParts.push(nextTxt);
+                valConfs.push(toNormalizedConf(nextCell.confidence, lineConf));
+                prevX2 = nb ? nb[2] : prevX2;
               }
-              valParts.push(nextTxt);
-              valConfs.push(toNormalizedConf(nextCell.confidence, lineConf));
-              prevX2 = nextCell.box ? nextCell.box[2] : prevX2;
+              const joined = cleanValue(valParts.join(' '));
+              if (joined && !isStopOrLabelText(joined) && (!valueValidator || valueValidator(joined))) {
+                const meanConf = valConfs.reduce((a, b) => a + b, 0) / Math.max(1, valConfs.length);
+                return {
+                  value: joined,
+                  confidence: Number(meanConf.toFixed(2)),
+                  box: line.box || null,
+                  page: line.page || 1
+                };
+              }
             }
-            const joined = cleanValue(valParts.join(' '));
-            if (joined && (!valueValidator || valueValidator(joined))) {
-              const meanConf = valConfs.reduce((a, b) => a + b, 0) / Math.max(1, valConfs.length);
-              return {
-                value: joined,
-                confidence: Number(meanConf.toFixed(2)),
-                box: line.box || null,
-                page: line.page || 1
-              };
+
+            // 2) Cell-level vertical column alignment: value sits below this column label (1-2 rows down)
+            if (allowNextLine) {
+              const labelH = Math.max(10, labelBox[3] - labelBox[1]);
+              const labelCx = (labelBox[0] + labelBox[2]) / 2;
+              let bestMatch = null;
+              let bestDist = Infinity;
+
+              for (let step = 1; step <= 2 && i + step < ocrLines.length; step++) {
+                const nextLine = ocrLines[i + step];
+                if (nextLine.page !== line.page) break;
+                const nBox = nextLine.box || [0, 0, 500, 20];
+                const vGap = nBox[1] - labelBox[3];
+                if (vGap < -8 || vGap > Math.max(70, labelH * 3.8)) continue;
+
+                const nCells = Array.isArray(nextLine.cells) && nextLine.cells.length > 0
+                  ? nextLine.cells
+                  : [{ text: nextLine.text, box: nBox, confidence: nextLine.confidence, page: nextLine.page }];
+
+                for (const nc of nCells) {
+                  const candTxt = cleanNextLineCandidate(nc.text);
+                  if (!candTxt || isLabelColonText(candTxt) || isStopOrLabelText(candTxt)) continue;
+                  if (valueValidator && !valueValidator(candTxt)) continue;
+                  const cBox = nc.box || nBox;
+                  const horizOverlap = Math.min(labelBox[2] + 90, cBox[2]) - Math.max(labelBox[0] - 40, cBox[0]);
+                  if (horizOverlap <= 0) continue;
+                  const cCx = (cBox[0] + cBox[2]) / 2;
+                  const dist = Math.abs(cCx - labelCx) + (step - 1) * 25;
+                  if (dist < bestDist) {
+                    bestDist = dist;
+                    bestMatch = {
+                      value: candTxt,
+                      confidence: toNormalizedConf(nc.confidence, lineConf * 0.93),
+                      box: cBox,
+                      page: nc.page || nextLine.page || 1
+                    };
+                  }
+                }
+                if (bestMatch) return bestMatch;
+              }
             }
           }
         }
       }
 
       if (allowNextLine && matchesLabelToken(lineText, bareLabelRegex, labels) && i + 1 < ocrLines.length) {
-        const nextLine = ocrLines[i + 1];
-        if (nextLine.page === line.page) {
-          const lBox = line.box || [0, 0, 500, 20];
+        const lBox = line.box || [0, 0, 500, 20];
+        const lH = Math.max(10, lBox[3] - lBox[1]);
+        for (let step = 1; step <= 2 && i + step < ocrLines.length; step++) {
+          const nextLine = ocrLines[i + step];
+          if (nextLine.page !== line.page) break;
           const nBox = nextLine.box || [0, 0, 500, 20];
           const verticalGap = nBox[1] - lBox[3];
           const horizOverlap = Math.min(lBox[2] + 180, nBox[2]) - Math.max(lBox[0] - 40, nBox[0]);
           const nextCandidate = cleanNextLineCandidate(nextLine.text);
           if (
             nextCandidate &&
-            !nextCandidate.includes(':') &&
-            !KNOWN_STOP_LABEL_PATTERN.test(nextCandidate) &&
-            verticalGap <= Math.max(40, (lBox[3] - lBox[1]) * 2.2) &&
+            !isLabelColonText(nextCandidate) &&
+            !isStopOrLabelText(nextCandidate) &&
+            verticalGap <= Math.max(60, lH * 3.5) &&
             horizOverlap > 0 &&
             (!valueValidator || valueValidator(nextCandidate))
           ) {
@@ -301,24 +397,32 @@ function extractSpatialLabeledField(ocrLines, textLines, labels, options = {}) {
     }
   }
 
-  // Pass 2: Plain line text fallback
+  // Pass 2: Plain line text fallback (supports inline, mid-line, and values 1-2 lines below)
   for (let i = 0; i < textLines.length; i++) {
     const line = textLines[i].replace(/([a-z])I(?=\b|\s|[:\-–—])/g, '$1l');
     const inlineMatch = line.match(inlineRegex) || line.match(midLineRegex);
     if (inlineMatch) {
-      let candidate = cleanValue(inlineMatch[1]);
-      if (candidate && /\s{2,}[A-Za-z][A-Za-z /]+:/.test(candidate)) {
-        candidate = cleanValue(candidate.split(/\s{2,}(?=[A-Za-z][A-Za-z /]+:)/)[0]);
-      }
-      if (candidate && (!valueValidator || valueValidator(candidate))) {
+      const candidate = sanitizeInlineCandidate(inlineMatch[1]);
+      if (candidate && !isStopOrLabelText(candidate) && (!valueValidator || valueValidator(candidate))) {
         return { value: candidate, confidence: 0.88 };
       }
     }
 
-    if (allowNextLine && matchesLabelToken(textLines[i], bareLabelRegex, labels) && i + 1 < textLines.length) {
-      const nextCandidate = cleanNextLineCandidate(textLines[i + 1]);
-      if (nextCandidate && !nextCandidate.includes(':') && (!valueValidator || valueValidator(nextCandidate))) {
-        return { value: nextCandidate, confidence: 0.80 };
+    const bareOrHeaderMatch =
+      matchesLabelToken(textLines[i], bareLabelRegex, labels) ||
+      new RegExp(`(?:^|\\s{2,}|\\/)${bilingualPrefix}(?:${labelPattern})\\s*[:\\-–—]?(?:\\s{2,}|$)`, 'i').test(textLines[i]);
+
+    if (allowNextLine && bareOrHeaderMatch && i + 1 < textLines.length) {
+      for (let step = 1; step <= 2 && i + step < textLines.length; step++) {
+        const nextCandidate = cleanNextLineCandidate(textLines[i + step]);
+        if (
+          nextCandidate &&
+          !isLabelColonText(nextCandidate) &&
+          !isStopOrLabelText(nextCandidate) &&
+          (!valueValidator || valueValidator(nextCandidate))
+        ) {
+          return { value: nextCandidate, confidence: step === 1 ? 0.80 : 0.74 };
+        }
       }
     }
   }
@@ -343,10 +447,13 @@ function extractFirstRegex(text, regex, groupIndex = 1, ocrLines = [], fallbackC
 }
 
 function extractDateByLabels(ocrLines, textLines, text, labels, fallbackRegex = null) {
-  const labeled = extractSpatialLabeledField(ocrLines, textLines, labels);
+  const labeled = extractSpatialLabeledField(ocrLines, textLines, labels, {
+    valueValidator: isValidDateLikeValue
+  });
   if (labeled.value) return labeled;
   if (fallbackRegex) {
-    return extractFirstRegex(text, fallbackRegex, 1, ocrLines, 0.78);
+    const fb = extractFirstRegex(text, fallbackRegex, 1, ocrLines, 0.78);
+    if (fb.value && isValidDateLikeValue(fb.value)) return fb;
   }
   return { value: null, confidence: null };
 }
@@ -536,17 +643,50 @@ function extractUnlabeledIdName(ocrLines, textLines, documentType) {
       ? ocrLines.map((l) => ({ text: String(l.text || ''), confidence: toNormalizedConf(l.confidence, 0.85) }))
       : (textLines || []).map((t) => ({ text: String(t || ''), confidence: 0.82 }));
 
+  // Strongly prefer an explicit DOB/YOB label anchor before falling back to bare dates (which can appear in addresses)
   let anchorIdx = lines.findIndex((l) =>
-    /(?:date\s*of\s*birth|d\.?[o0]\.?[b8]\.?|00[b8]|year\s*of\s*birth|जन्म\s*तिथि|^\s*(?:19|20)\d{2}[\/\-]\d{2}[\/\-]\d{2}\s*$|^\s*\d{2}[\/\-]\d{2}[\/\-](?:19|20)\d{2}\s*$)/i.test(
-      l.text
-    )
+    /(?:date\s*of\s*birth|d\.?[o0]\.?[b8]\.?|[o0]0[b8]|year\s*of\s*birth|\byob\b|जन्म\s*तिथि)/i.test(l.text)
   );
   if (anchorIdx <= 0) {
-    anchorIdx = lines.findIndex((l) => /\b(?:male|female|transgender)\b/i.test(l.text));
+    anchorIdx = lines.findIndex((l) =>
+      /\b(?:\d{2}[\/.\-]\d{2}[\/.\-](?:19|20)\d{2}|(?:19|20)\d{2}[\/.\-]\d{2}[\/.\-]\d{2})\b/.test(l.text)
+    );
+  }
+  if (anchorIdx <= 0) {
+    anchorIdx = lines.findIndex((l) => /\b(?:male|female|transgender|पुरुष|महिला)\b/i.test(l.text));
+  }
+  if (anchorIdx <= 0 && documentType === 'Aadhaar Card') {
+    anchorIdx = lines.findIndex((l) => /\b[2-9]\d{3}\s?\d{4}\s?\d{4}\b/.test(l.text));
   }
 
   const boilerplateRe =
-    /\b(government|india|govt|unique|identification|authority|uidai|aadhaar|aadhar|mera|pehchan|income|tax|department|permanent|account|number|card|male|female|transgender|dob|birth|issued|download|address|enrolment|enrollment|vid|help|gov|org|election|commission|driving|licence|license|republic|father|mother|guardian|husband|wife|son|daughter|signature|sign|name|date|gender|sex)\b/i;
+    /\b(government|india|govt|unique|identification|authority|uidai|aadhaar|aadhar|mera|pehchan|income|tax|department|permanent|account|number|card|male|female|transgender|dob|birth|issued|download|address|enrolment|enrollment|vid|help|gov|org|election|commission|driving|licence|license|republic|father|mother|guardian|husband|wife|son|daughter|signature|sign|name|date|gender|sex|minor|valid|validity|to|of|the|and|for)\b/i;
+
+  const isCleanCandidate = (rawLine, lineConf, allowDevanagari = false) => {
+    let raw = String(rawLine || '').trim();
+    if (!raw) return null;
+    // Skip guardian / relation lines ("S/O ...", "D/O ...", "W/O ...", "C/O ...")
+    if (/^\s*(?:s\/o|d\/o|w\/o|c\/o|s\/d\/w)\b/i.test(raw)) return null;
+    if (/[\u0900-\u097F]/.test(raw) && /[A-Za-z]{2,}/.test(raw)) {
+      const latinSeg = raw.replace(/[\u0900-\u097F|\/]+/g, ' ').trim();
+      if (latinSeg) raw = latinSeg;
+    }
+    raw = raw.replace(/^[^A-Za-z\u0900-\u097F]+|[^A-Za-z\u0900-\u097F.]+$/g, '').trim();
+    const cleaned = cleanValue(raw);
+    if (!cleaned || cleaned.length < 3 || cleaned.length > 52) return null;
+    if (/\d|[:@]/.test(cleaned) || boilerplateRe.test(cleaned) || !isValidPersonName(cleaned)) return null;
+
+    if (!allowDevanagari) {
+      if (!/^[A-Za-z][A-Za-z.'\s-]{2,50}$/.test(cleaned)) return null;
+    } else if (!/^[\u0900-\u097FA-Za-z][\u0900-\u097FA-Za-z.'\s-]{2,50}$/.test(cleaned)) {
+      return null;
+    }
+
+    const words = cleaned.split(/\s+/).filter(Boolean);
+    if (words.length < 1 || words.length > 5 || !words.some((w) => w.length >= 2)) return null;
+    if (lineConf < 0.42) return null;
+    return cleaned;
+  };
 
   // If a Father/Guardian label appears above the DOB/Gender anchor, look above the guardian line first
   // so an unlabeled cardholder name is never confused with a guardian name.
@@ -555,28 +695,38 @@ function extractUnlabeledIdName(ocrLines, textLines, documentType) {
   );
   const searchAnchors = guardianLabelIdx > 0 ? [guardianLabelIdx, anchorIdx] : [anchorIdx];
 
-  for (const anchor of searchAnchors) {
-    if (anchor <= 0) continue;
-    for (let i = anchor - 1; i >= Math.max(0, anchor - 4); i--) {
-      let raw = lines[i].text.trim();
-      if (!raw) continue;
-      if (/[\u0900-\u097F]/.test(raw) && /[A-Za-z]{2,}/.test(raw)) {
-        const latinSeg = raw.replace(/[\u0900-\u097F|]+/g, ' ').trim();
-        if (latinSeg) raw = latinSeg;
+  for (const allowDevanagari of [false, true]) {
+    for (const anchor of searchAnchors) {
+      if (anchor <= 0) continue;
+      for (let i = anchor - 1; i >= Math.max(0, anchor - 8); i--) {
+        const cleaned = isCleanCandidate(lines[i].text, lines[i].confidence, allowDevanagari);
+        if (cleaned) {
+          return {
+            value: cleaned,
+            confidence: Number((Math.max(0.45, lines[i].confidence) * 0.92).toFixed(2))
+          };
+        }
       }
-      const cleaned = cleanValue(raw);
-      if (!cleaned || cleaned.length < 3 || cleaned.length > 50) continue;
-      if (/\d|:/.test(cleaned) || boilerplateRe.test(cleaned) || !isValidPersonName(cleaned)) continue;
-      if (!/^[A-Za-z][A-Za-z.'\s]{2,48}$/.test(cleaned)) continue;
+    }
 
-      const words = cleaned.split(/\s+/).filter(Boolean);
-      if (words.length < 1 || words.length > 5 || !words.some((w) => w.length >= 2)) continue;
-      if (lines[i].confidence < 0.65) continue;
-
-      return {
-        value: cleaned,
-        confidence: Number((lines[i].confidence * 0.92).toFixed(2))
-      };
+    // Top-down fallback for Aadhaar / PAN when address or S/O sits between Name and DOB:
+    // look immediately below "Government of India" / "To" / "Permanent Account Number Card"
+    const topHeaderIdx = lines.findIndex((l) =>
+      /(?:government\s+of\s+india|unique\s+identification|भारत\s+सरकार|^\s*to\s*$|permanent\s+account\s+number\s+card|\b[A-Z]{5}\d{4}[A-Z]\b)/i.test(
+        l.text
+      )
+    );
+    if (topHeaderIdx >= 0) {
+      for (let i = topHeaderIdx + 1; i < Math.min(lines.length, topHeaderIdx + 6); i++) {
+        if (/(?:enrolment|enrollment|aadhaar|father|dob|date\s*of\s*birth)/i.test(lines[i].text)) continue;
+        const cleaned = isCleanCandidate(lines[i].text, lines[i].confidence, allowDevanagari);
+        if (cleaned) {
+          return {
+            value: cleaned,
+            confidence: Number((Math.max(0.45, lines[i].confidence) * 0.90).toFixed(2))
+          };
+        }
+      }
     }
   }
 
@@ -585,13 +735,20 @@ function extractUnlabeledIdName(ocrLines, textLines, documentType) {
 
 function normalizeDateToken(result) {
   if (!result?.value) return result;
-  const m = String(result.value).match(/(\d{2}[\/\-]\d{2}[\/\-]\d{2,4}|\d{4}[\/\-]\d{2}[\/\-]\d{2}|\b(?:19|20)\d{2}\b)/);
+  const m = String(result.value).match(/(\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{2,4}|\d{4}[\/.\-]\d{1,2}[\/.\-]\d{1,2}|\b(?:19|20)\d{2}\b)/);
   if (!m) return result;
   return { ...result, value: m[1] };
 }
 
 const ADDRESS_OR_NON_NAME_RE =
-  /\b(?:road|rd|street|st|lane|nagar|colony|sector|phase|block|plot|flat|house|floor|district|dist|tehsil|taluka|village|post|pin|pincode|state|india|pradesh|maharashtra|karnataka|gujarat|delhi|mumbai|pune|indore|bengaluru|bangalore|chennai|kolkata|hyderabad|address)\b/i;
+  /\b(?:road|rd|street|st|lane|nagar|colony|sector|phase|block|plot|flat|house|floor|district|dist|tehsil|taluka|village|post|pin|pincode|state|india|pradesh|maharashtra|karnataka|gujarat|delhi|mumbai|pune|indore|bengaluru|bangalore|chennai|kolkata|hyderabad|address|signature|validity|valid|minor)\b/i;
+
+const NON_NAME_SINGLE_WORDS = new Set([
+  'of', 'the', 'and', 'for', 'from', 'to', 'in', 'on', 'by', 'with', 'at', 'as', 'is', 'or',
+  'yes', 'no', 'na', 'nil', 'male', 'female', 'transgender', 'other', 'minor', 'signature', 'sign',
+  'validity', 'valid', 'name', 'date', 'birth', 'dob', 'sex', 'gender', 'card', 'govt', 'government',
+  'india', 'department', 'authority', 'number', 'permanent', 'account', 'income', 'tax', 'form', 'nt', 'tr'
+]);
 
 function dedupeRepeatedPhrase(val) {
   const cleaned = cleanValue(val);
@@ -613,6 +770,8 @@ function isValidPersonName(val) {
   if (!cleaned || cleaned.length < 2 || cleaned.length > 60) return false;
   if (/\d|[:@]/.test(cleaned)) return false;
   if (ADDRESS_OR_NON_NAME_RE.test(cleaned)) return false;
+  const words = cleaned.toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length === 0 || words.every((w) => NON_NAME_SINGLE_WORDS.has(w))) return false;
   return /[A-Za-z\u0900-\u097F]{2,}/.test(cleaned);
 }
 
@@ -681,13 +840,13 @@ function extractIdentityFields(text, textLines, ocrLines, documentType) {
     ocrLines,
     textLines,
     text,
-    ['date of birth', 'dob', 'd0b', '008', 'd.o.b', 'birth date', 'year of birth', 'जन्म तिथि'],
-    /(?:^|[\s/|])(?:date\s*of\s*birth|d\.?[o0]\.?[b8]\.?|00[b8]|year\s*of\s*birth|जन्म\s*तिथि)\s*[:\-–—]?\s*(\d{2}[\/\-]\d{2}[\/\-]\d{2,4}|\d{4}[\/\-]\d{2}[\/\-]\d{2})/i
+    ['date of birth', 'dob', 'd0b', 'do8', '008', 'd.o.b', 'birth date', 'year of birth', 'जन्म तिथि'],
+    /(?:^|[\s/|])(?:date\s*of\s*birth|d\.?[o0]\.?[b8]\.?|[o0]0[b8]|year\s*of\s*birth|जन्म\s*तिथि)\s*[:\-–—]?\s*(\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{2,4}|\d{4}[\/.\-]\d{1,2}[\/.\-]\d{1,2})/i
   );
-  if (!dob.value && documentType === 'Aadhaar Card') {
+  if (!dob.value && (documentType === 'Aadhaar Card' || documentType === 'PAN Card')) {
     dob = extractFirstRegex(
       text,
-      /(?:^|\n)\s*((?:19|20)\d{2}-\d{2}-\d{2}|\d{2}[\/\-]\d{2}[\/\-](?:19|20)\d{2})\s*(?=\r?\n|$)/im,
+      /\b((?:19|20)\d{2}[\/.\-]\d{2}[\/.\-]\d{2}|\d{2}[\/.\-]\d{2}[\/.\-](?:19|20)\d{2})\b/,
       1,
       ocrLines,
       0.86
@@ -709,29 +868,46 @@ function extractIdentityFields(text, textLines, ocrLines, documentType) {
     gender = extractFirstRegex(text, /\b(Male|Female|Transgender|Other|पुरुष|महिला)\b/i, 1, ocrLines, 0.80);
   }
 
-  let docNumber = extractSpatialLabeledField(ocrLines, textLines, [
-    'document number',
-    'document no',
-    'id number',
-    'id no',
-    'aadhaar number',
-    'aadhaar no',
-    'masked aadhaar',
-    'permanent account number (pan)',
-    'permanent account number',
-    'pan number',
-    'pan no',
-    'pan',
-    'passport number',
-    'passport no',
-    'dl number',
-    'dl no',
-    'licence number',
-    'licence no',
-    'license number',
-    'license no',
-    'पहचान संख्या'
-  ]);
+  const isValidIdentityNumber = (val) => {
+    const cleaned = cleanValue(val);
+    if (!cleaned || KNOWN_STOP_LABEL_PATTERN.test(cleaned)) return false;
+    if (/^(?:card|minor|signature|valid|validity|male|female)$/i.test(cleaned)) return false;
+    if (documentType === 'PAN Card') return /^[A-Z]{5}\d{4}[A-Z]$/i.test(cleaned.replace(/\s+/g, ''));
+    if (documentType === 'Aadhaar Card') {
+      const compact = cleaned.replace(/\s+/g, '');
+      return /^(?:[2-9]\d{11}|[xX*]{4,8}\d{4})$/.test(compact);
+    }
+    return /\d/.test(cleaned) && cleaned.length >= 6 && cleaned.length <= 28;
+  };
+
+  let docNumber = extractSpatialLabeledField(
+    ocrLines,
+    textLines,
+    [
+      'document number',
+      'document no',
+      'id number',
+      'id no',
+      'aadhaar number',
+      'aadhaar no',
+      'masked aadhaar',
+      'permanent account number (pan)',
+      'permanent account number',
+      'pan number',
+      'pan no',
+      'pan',
+      'passport number',
+      'passport no',
+      'dl number',
+      'dl no',
+      'licence number',
+      'licence no',
+      'license number',
+      'license no',
+      'पहचान संख्या'
+    ],
+    { valueValidator: isValidIdentityNumber }
+  );
   if (!docNumber.value && documentType === 'Aadhaar Card') {
     // Strip 16-digit VID lines so VID is never mistaken for the 12-digit Aadhaar number
     const textWithoutVid = text.replace(/(?:vid\s*[:\-]?\s*)?\b\d{4}\s?\d{4}\s?\d{4}\s?\d{4}\b/gi, ' ');
@@ -787,6 +963,15 @@ function extractIdentityFields(text, textLines, ocrLines, documentType) {
     extractDateByLabels(ocrLines, textLines, text, [
       'expiry date',
       'date of expiry',
+      'validity (nt)validity(tr)',
+      'validity (nt) validity(tr)',
+      'validity (nt) validity (tr)',
+      'validity (nt)',
+      'validity(nt)',
+      'validity (tr)',
+      'validity(tr)',
+      'valid till (nt)',
+      'valid upto (nt)',
       'valid till',
       'valid upto',
       'expires on'
@@ -1347,7 +1532,20 @@ function extractTransportFields(text, textLines, ocrLines) {
     extractDateByLabels(ocrLines, textLines, text, ['regn. date', 'regn date', 'registration date', 'reg date', 'issue date', 'valid from', 'test date'])
   );
   const expiryDate = normalizeDateToken(
-    extractDateByLabels(ocrLines, textLines, text, ['reg. validity', 'reg validity', 'valid upto', 'valid till', 'expiry date'])
+    extractDateByLabels(ocrLines, textLines, text, [
+      'reg. validity',
+      'reg validity',
+      'validity (nt)validity(tr)',
+      'validity (nt) validity(tr)',
+      'validity (nt) validity (tr)',
+      'validity (nt)',
+      'validity(nt)',
+      'validity (tr)',
+      'validity(tr)',
+      'valid upto',
+      'valid till',
+      'expiry date'
+    ])
   );
 
   return [

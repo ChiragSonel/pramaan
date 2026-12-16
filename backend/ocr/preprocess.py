@@ -206,7 +206,7 @@ def assess_image_quality(img):
     is_overexposed = mean_brightness > 210.0 and contrast_std < 38.0
     has_shadows = illumination_spread > 40.0 and mean_brightness < 230.0
     is_low_contrast = contrast_std < 28.0 or dynamic_range < 85.0
-    is_low_res = min(w, h) < 950
+    is_low_res = min(w, h) < 1080
     has_noise = noise_mad > 6.5 or blockiness > 0.35
     has_faded_text = (fg_bg_sep < 52.0 and not is_overexposed) or (contrast_std < 32.0 and laplacian_var < 120.0)
     has_complex_bg = bg_complexity > 22.0 or (sat_complexity > 75.0 and bg_complexity > 14.0)
@@ -354,8 +354,24 @@ def detect_and_warp_document(img):
             continue
         peri = cv2.arcLength(cnt, True)
         approx = cv2.approxPolyDP(cnt, 0.025 * peri, True)
+        quad_pts = None
         if len(approx) == 4 and cv2.isContourConvex(approx):
-            pts_full = approx.reshape(4, 2).astype("float32") / max(1e-6, det_scale)
+            quad_pts = approx.reshape(4, 2).astype("float32")
+        elif 4 <= len(approx) <= 8 and 0.20 <= ratio <= 0.88:
+            # Handle rounded-corner ID cards (Aadhaar/PAN/DL) whose corners break exact 4-pt approx
+            min_rect = cv2.minAreaRect(cnt)
+            rw, rh = min_rect[1]
+            rect_area = max(1.0, float(rw * rh))
+            if rw > 40 and rh > 40 and (area / rect_area) >= 0.82:
+                quad_pts = cv2.boxPoints(min_rect).astype("float32")
+
+        if quad_pts is not None:
+            pts_full = quad_pts / max(1e-6, det_scale)
+            # Expand slightly outward (2.5%) so edge text near card borders is never clipped
+            centroid = np.mean(pts_full, axis=0, keepdims=True)
+            pts_full = centroid + (pts_full - centroid) * 1.025
+            pts_full[:, 0] = np.clip(pts_full[:, 0], 0, w - 1)
+            pts_full[:, 1] = np.clip(pts_full[:, 1], 0, h - 1)
             rect = _order_quad_points(pts_full)
             (tl, tr, br, bl) = rect
             width_a = np.linalg.norm(br - bl)
@@ -477,7 +493,7 @@ def rotate_image_bound(img, angle_deg):
     )
 
 
-def upscale_for_small_text(img, min_short_edge=1200, max_long_edge=2200):
+def upscale_for_small_text(img, min_short_edge=1300, max_long_edge=2400):
     """Upscales low-resolution or small-print images cleanly while bounding memory."""
     h, w = img.shape[:2]
     short_edge = min(h, w)
@@ -709,6 +725,41 @@ def enhance_glare_and_overexposed(img):
     return cv2.addWeighted(merged, 1.3, gaussian, -0.3, 0)
 
 
+def boost_document_text(img):
+    """
+    Document-grade text isolation for colored, holographic, or patterned ID cards (PAN/Aadhaar/DL)
+    and dense certificates: selects optimal luminance/channel contrast, removes patterned backgrounds
+    via morphological closing division, boosts local contrast with CLAHE, and sharpens strokes.
+    """
+    bgr = img if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    if img.ndim == 3:
+        # Blend standard gray with LAB-L so colored headers/watermarks don't flatten ink contrast
+        l_chan = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)[:, :, 0]
+        base_gray = np.minimum(gray, l_chan) if float(np.std(l_chan)) > float(np.std(gray)) * 0.95 else gray
+    else:
+        base_gray = gray
+    h, w = base_gray.shape[:2]
+
+    # Gentle edge-preserving denoise so patterned card textures don't get amplified
+    smooth = cv2.bilateralFilter(base_gray, 5, 22, 22)
+    ksize = max(25, (min(h, w) // 18) | 1)
+    bg = _fast_morph_bg(smooth, ksize)
+    norm = cv2.divide(smooth, np.maximum(bg, 24), scale=255)
+
+    # Preserve strong ink contrast while keeping midtones legible
+    blended = np.clip(0.78 * norm.astype(np.float32) + 0.22 * smooth.astype(np.float32), 0, 255).astype(np.uint8)
+    p2, p98 = np.percentile(blended, (1.5, 98.5))
+    span = max(20.0, float(p98 - p2))
+    stretched = np.clip((blended.astype(np.float32) - p2) * (255.0 / span), 0, 255).astype(np.uint8)
+
+    clahe = cv2.createCLAHE(clipLimit=2.4, tileGridSize=(8, 8))
+    enh = clahe.apply(stretched)
+    gauss = cv2.GaussianBlur(enh, (0, 0), 0.9)
+    sharp = cv2.addWeighted(enh, 1.42, gauss, -0.42, 0)
+    return cv2.cvtColor(sharp, cv2.COLOR_GRAY2BGR)
+
+
 _VARIANT_BUILDERS = {
     "shadow_contrast": enhance_shadow_and_contrast,
     "dull_enhanced": enhance_dull_and_low_quality,
@@ -718,16 +769,17 @@ _VARIANT_BUILDERS = {
     "super_resolved": super_resolve_text,
     "denoised": denoise_and_clean_artifacts,
     "faded_grayscale": enhance_faded_and_grayscale,
+    "text_boosted": boost_document_text,
 }
 
 
 def select_targeted_variants(quality):
     """
-    Strictly quality-guided variant selection: picks only the preprocessing variants
-    warranted by the measured image quality issues instead of running every filter blindly.
+    Quality-guided variant selection: prioritizes filters warranted by measured quality issues
+    and always retains strong text-isolation/upscaled fallbacks for complete text coverage.
     """
     if not quality:
-        return ["raw_oriented", "deskewed_upscaled"]
+        return ["raw_oriented", "text_boosted", "deskewed_upscaled"]
 
     is_crisp = (
         not quality.get("isBlurry")
@@ -741,7 +793,7 @@ def select_targeted_variants(quality):
         and not quality.get("isLowRes")
     )
     if is_crisp:
-        return ["raw_oriented", "dull_enhanced"]
+        return ["raw_oriented", "text_boosted", "dull_enhanced"]
 
     selected = []
     if quality.get("isBlurry"):
@@ -755,12 +807,13 @@ def select_targeted_variants(quality):
     if quality.get("isLowLight") or quality.get("isLowContrast") or quality.get("isDull"):
         selected.append("dull_enhanced")
     if quality.get("hasFadedText") or quality.get("hasComplexBackground"):
+        selected.append("text_boosted")
         selected.append("faded_grayscale")
     if quality.get("hasNoiseOrArtifacts"):
         selected.append("denoised")
 
-    # Always include clean upscaled/adaptive fallbacks for recovery if primary yields poor OCR
-    selected.extend(["deskewed_upscaled", "adaptive_binarized"])
+    # Always include text-isolation, upscaled, and adaptive fallbacks for full text recovery
+    selected.extend(["text_boosted", "deskewed_upscaled", "adaptive_binarized"])
     return list(dict.fromkeys(selected))
 
 

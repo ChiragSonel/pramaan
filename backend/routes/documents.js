@@ -5,6 +5,7 @@ import {
   listDocuments,
   getDocument,
   downloadDocument,
+  downloadDocumentReport,
   viewDocumentFile,
   previewDocumentPage,
   previewEnhancedDocumentPage,
@@ -57,6 +58,7 @@ router.post(
 router.get('/', validate({ query: listQuerySchema }), listDocuments);
 router.get('/:id', validate({ params: idParamSchema }), getDocument);
 router.get('/:id/download', validate({ params: idParamSchema }), downloadDocument);
+router.get('/:id/report', validate({ params: idParamSchema }), downloadDocumentReport);
 router.get('/:id/file', validate({ params: idParamSchema }), viewDocumentFile);
 router.get('/:id/preview', validate({ params: idParamSchema }), previewDocumentPage);
 router.get('/:id/enhanced-preview', validate({ params: idParamSchema }), previewEnhancedDocumentPage);

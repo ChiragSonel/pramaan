@@ -167,10 +167,10 @@ function parseComparableDate(raw = '') {
   if (!s) return null;
   if (/^(?:19|20)\d{2}$/.test(s)) return { year: Number(s), month: null, day: null };
 
-  let m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+  let m = s.match(/^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{4})$/);
   if (m) return { day: Number(m[1]), month: Number(m[2]), year: Number(m[3]) };
 
-  m = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
+  m = s.match(/^(\d{4})[\/.\-](\d{1,2})[\/.\-](\d{1,2})$/);
   if (m) return { year: Number(m[1]), month: Number(m[2]), day: Number(m[3]) };
 
   m = s.match(/^(\d{1,2})\s+([A-Za-z]{3,9})[,\s\-]+(\d{4})$/);
@@ -500,8 +500,65 @@ export function matchAgainstMockDatabase({ metadataResult }) {
     let hardMismatchCount = 0;
     let uncertainOcrCount = 0;
     let verifiedMatchCount = 0;
+    let docNumberMatched = false;
+    let nameMatched = false;
+    let dobMatched = !matchedRecord.date_of_birth;
+    let issueDateMatched = false;
+    let expiryDateMatched = false;
 
-    // A. Document Number comparison
+    const evaluateDateComparison = ({ fieldKey, label, extractedField, storedValue, isCore = false }) => {
+      if (!storedValue) return false;
+      if (extractedField?.value) {
+        const conf = getFieldConfidence(extractedField);
+        if (datesMatch(extractedField.value, storedValue)) {
+          verifiedMatchCount++;
+          matchedFields.push({
+            field: fieldKey,
+            label,
+            extractedMasked: extractedField.value,
+            recordMasked: storedValue,
+            matchStatus: 'MATCH',
+            note: `${label} matches mock record.`
+          });
+          return true;
+        }
+        if (conf < 0.72) {
+          uncertainOcrCount++;
+          matchedFields.push({
+            field: fieldKey,
+            label,
+            extractedMasked: extractedField.value,
+            recordMasked: isCore ? '[Protected until clear OCR]' : storedValue,
+            matchStatus: 'UNCERTAIN_OCR',
+            note: `Low OCR confidence (${Math.round(conf * 100)}%) on ${label} — not marked as a mismatch.`
+          });
+          return false;
+        }
+        hardMismatchCount++;
+        matchedFields.push({
+          field: fieldKey,
+          label,
+          extractedMasked: extractedField.value,
+          recordMasked: storedValue,
+          matchStatus: 'MISMATCH',
+          note: `Extracted ${label.toLowerCase()} differs from stored mock record.`
+        });
+        return false;
+      }
+
+      uncertainOcrCount++;
+      matchedFields.push({
+        field: fieldKey,
+        label,
+        extractedMasked: 'Not Detected',
+        recordMasked: isCore ? '[Present in mock DB]' : storedValue,
+        matchStatus: 'NOT_READ',
+        note: `${label} not detected in OCR output.`
+      });
+      return false;
+    };
+
+    // A. Document Number comparison (core field)
     if (docNumField?.value) {
       const idConf = getFieldConfidence(docNumField);
       const idExact =
@@ -509,6 +566,7 @@ export function matchAgainstMockDatabase({ metadataResult }) {
 
       if (idExact) {
         verifiedMatchCount++;
+        docNumberMatched = true;
         matchedFields.push({
           field: 'documentNumber',
           label: 'Document Number',
@@ -550,12 +608,13 @@ export function matchAgainstMockDatabase({ metadataResult }) {
       });
     }
 
-    // B. Holder Name comparison
+    // B. Holder Name comparison (core field)
     if (holderField?.value) {
       const nameConf = getFieldConfidence(holderField);
       const sim = nameSimilarity(holderField.value, matchedRecord.holder_name);
       if (sim >= 0.82) {
         verifiedMatchCount++;
+        nameMatched = true;
         matchedFields.push({
           field: 'holderName',
           label: 'Holder Name',
@@ -597,102 +656,75 @@ export function matchAgainstMockDatabase({ metadataResult }) {
       });
     }
 
-    // C. Date of Birth comparison (when stored on mock record)
+    // C. Date of Birth comparison (core field when stored on mock record)
     if (matchedRecord.date_of_birth) {
-      if (dobField?.value) {
-        const dobConf = getFieldConfidence(dobField);
-        if (datesMatch(dobField.value, matchedRecord.date_of_birth)) {
-          verifiedMatchCount++;
-          matchedFields.push({
-            field: 'dateOfBirth',
-            label: 'Date of Birth',
-            extractedMasked: dobField.value,
-            recordMasked: matchedRecord.date_of_birth,
-            matchStatus: 'MATCH',
-            note: 'Date of birth matches mock record.'
-          });
-        } else if (dobConf < 0.72) {
-          uncertainOcrCount++;
-          matchedFields.push({
-            field: 'dateOfBirth',
-            label: 'Date of Birth',
-            extractedMasked: dobField.value,
-            recordMasked: '[Protected until clear OCR]',
-            matchStatus: 'UNCERTAIN_OCR',
-            note: `Low OCR confidence (${Math.round(dobConf * 100)}%) on DOB — not marked as a mismatch.`
-          });
-        } else {
-          hardMismatchCount++;
-          matchedFields.push({
-            field: 'dateOfBirth',
-            label: 'Date of Birth',
-            extractedMasked: dobField.value,
-            recordMasked: matchedRecord.date_of_birth,
-            matchStatus: 'MISMATCH',
-            note: 'Extracted date of birth differs from stored mock record.'
-          });
-        }
-      } else {
-        uncertainOcrCount++;
-        matchedFields.push({
-          field: 'dateOfBirth',
-          label: 'Date of Birth',
-          extractedMasked: 'Not Detected',
-          recordMasked: '[Present in mock DB]',
-          matchStatus: 'NOT_READ',
-          note: 'Date of birth not detected in OCR output.'
-        });
-      }
+      dobMatched = evaluateDateComparison({
+        fieldKey: 'dateOfBirth',
+        label: 'Date of Birth',
+        extractedField: dobField,
+        storedValue: matchedRecord.date_of_birth,
+        isCore: true
+      });
     }
 
-    // D. Issue / Expiry optional checks if both stored and extracted
-    if (matchedRecord.issue_date && issueField?.value) {
-      const issConf = getFieldConfidence(issueField);
-      if (datesMatch(issueField.value, matchedRecord.issue_date)) {
-        matchedFields.push({
-          field: 'issueDate',
-          label: 'Issue Date',
-          extractedMasked: issueField.value,
-          recordMasked: matchedRecord.issue_date,
-          matchStatus: 'MATCH',
-          note: 'Issue date matches mock record.'
-        });
-      } else if (issConf >= 0.75) {
-        hardMismatchCount++;
-        matchedFields.push({
-          field: 'issueDate',
-          label: 'Issue Date',
-          extractedMasked: issueField.value,
-          recordMasked: matchedRecord.issue_date,
-          matchStatus: 'MISMATCH',
-          note: 'Issue date differs from stored mock record.'
-        });
-      }
+    // D. Issue Date & Expiry Date comparisons (verified when stored on mock record)
+    if (matchedRecord.issue_date) {
+      issueDateMatched = evaluateDateComparison({
+        fieldKey: 'issueDate',
+        label: 'Issue Date',
+        extractedField: issueField,
+        storedValue: matchedRecord.issue_date,
+        isCore: false
+      });
     }
+    if (matchedRecord.expiry_date) {
+      expiryDateMatched = evaluateDateComparison({
+        fieldKey: 'expiryDate',
+        label: 'Expiry Date',
+        extractedField: expiryField,
+        storedValue: matchedRecord.expiry_date,
+        isCore: false
+      });
+    }
+
+    const coreFieldsMatched = Boolean(docNumberMatched && nameMatched && dobMatched);
+    const issueOk = !matchedRecord.issue_date || !issueField?.value || issueDateMatched;
+    const expiryOk = !matchedRecord.expiry_date || !expiryField?.value || expiryDateMatched;
+    const dataValidAndMatched = Boolean(hardMismatchCount === 0 && coreFieldsMatched && issueOk && expiryOk);
 
     let detailStatus = 'DETAILS MATCH';
+    let validationLabel = 'DATA VALID & MATCHED';
     let explanation = '';
 
     if (hardMismatchCount > 0) {
       detailStatus = 'DETAILS MISMATCH';
+      validationLabel = 'DATA MISMATCH';
       explanation = matchedBySecondaryPersonKey
         ? 'A team mock record exists for this Name + Date of Birth, but the extracted Document Number differs from the stored mock record.'
         : `Mock record found for ${matchedRecord.document_type} (${matchedRecord.document_number_masked}), but ${hardMismatchCount} extracted field(s) contradict the stored mock record.`;
     } else if (verifiedMatchCount === 0 || (matchedRecord.holder_name && !holderField?.value && !dobField?.value && ocrConfidence < 65)) {
       detailStatus = 'INSUFFICIENT DATA';
+      validationLabel = 'INSUFFICIENT DATA';
       explanation =
         'Mock record exists, but OCR could not clearly read secondary details (such as Name or Date of Birth) cleanly enough to confirm DETAILS MATCH.';
+    } else if (dataValidAndMatched) {
+      detailStatus = 'DETAILS MATCH';
+      validationLabel = 'DATA VALID & MATCHED';
+      const matchedLabels = matchedFields.filter((f) => f.matchStatus === 'MATCH').map((f) => f.label);
+      explanation = `Data is Valid and Matched against ${matchedRecord.document_type} mock record (${matchedRecord.document_number_masked}). Verified matching fields: ${matchedLabels.join(', ')}.`;
     } else {
       detailStatus = 'DETAILS MATCH';
+      validationLabel = 'PARTIAL MATCH (VERIFY)';
       explanation =
-        uncertainOcrCount > 0
-          ? `Mock record found for ${matchedRecord.document_type} (${matchedRecord.document_number_masked}). Readable primary fields match (${uncertainOcrCount} field skipped/uncertain due to low OCR clarity).`
-          : `Mock record found for ${matchedRecord.document_type} (${matchedRecord.document_number_masked}) and all comparable extracted details match.`;
+        `Mock record found for ${matchedRecord.document_type} (${matchedRecord.document_number_masked}). Readable fields match (${uncertainOcrCount} field(s) could not be read cleanly by OCR).`;
     }
 
     return {
       existenceStatus: 'RECORD FOUND',
       detailStatus,
+      dataValidAndMatched,
+      validationLabel,
+      coreFieldsMatched,
       mockRecordId: matchedRecord.id,
       memberGroup: matchedRecord.member_group,
       recordSource: 'MOCK_TEAM_DB',

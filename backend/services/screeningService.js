@@ -395,7 +395,9 @@ async function processDocumentScreening(documentId, actorUserId) {
   evaluation.summary = isUnreadable
     ? `Image unreadable or severely blurred (OCR ${rawOcrConfidence ?? 0}%) — please upload a clearer, well-lit photo or scan. Mock DB Check: ${mockMatch.existenceStatus}.`
     : `${formatValidation.summary} Mock DB Check: ${mockMatch.existenceStatus}${
-        mockMatch.existenceStatus === 'RECORD FOUND' ? ` (${mockMatch.detailStatus})` : ''
+        mockMatch.existenceStatus === 'RECORD FOUND'
+          ? ` (${mockMatch.dataValidAndMatched ? 'DATA VALID & MATCHED' : mockMatch.detailStatus})`
+          : ''
       }.`;
 
   const screenedAt = new Date().toISOString();

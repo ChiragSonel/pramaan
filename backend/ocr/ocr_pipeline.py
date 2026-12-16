@@ -19,7 +19,9 @@ import numpy as np
 from rapidocr import RapidOCR
 
 from preprocess import (
+    adaptive_binarize,
     assess_image_quality,
+    boost_document_text,
     detect_document_presence,
     enhance_dull_and_low_quality,
     prepare_document_geometry,
@@ -37,7 +39,7 @@ def get_rapidocr():
             params={
                 "EngineConfig.onnxruntime.intra_op_num_threads": 2,
                 "EngineConfig.onnxruntime.inter_op_num_threads": 1,
-                "Global.max_side_len": 1600,
+                "Global.max_side_len": 2400,
                 "Global.log_level": "error",
             }
         )
@@ -676,20 +678,21 @@ def analyze_visual_tampering(img, boxes, quality, lines=None, page_num=1, box_sc
     }
 
 
-def count_undecoded_ink_regions(img, boxes):
-    """Detects dark foreground text strokes outside high-confidence decoded boxes (e.g. Hindi lines)."""
+def _find_undecoded_ink_rects(img, boxes):
+    """Finds bounding rects [x1, y1, x2, y2] of dark text strokes outside decoded OCR boxes."""
+    if img is None or img.size == 0:
+        return []
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
     h, w = gray.shape
     blur = cv2.GaussianBlur(gray, (3, 3), 0)
     _, thresh = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
 
-    total_ink = int(cv2.countNonZero(thresh))
-    if total_ink < 150:
-        return False
+    if int(cv2.countNonZero(thresh)) < 150:
+        return []
 
     covered_mask = np.zeros((h, w), dtype=np.uint8)
-    for b in boxes:
-        if float(b.get("confidence", 0.0)) < 0.72:
+    for b in boxes or []:
+        if float(b.get("confidence", 0.0)) < 0.68:
             continue
         x1, y1, x2, y2 = b["box"]
         pad = 6
@@ -702,17 +705,22 @@ def count_undecoded_ink_regions(img, boxes):
         )
 
     uncovered = cv2.bitwise_and(thresh, cv2.bitwise_not(covered_mask))
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 3))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (14, 4))
     blobs = cv2.morphologyEx(uncovered, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2)))
     grouped = cv2.dilate(blobs, kernel, iterations=1)
     contours, _ = cv2.findContours(grouped, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    missed_text_blobs = 0
+    rects = []
     for cnt in contours:
         x, y, cw, ch = cv2.boundingRect(cnt)
-        if 18 <= cw <= w * 0.85 and 8 <= ch <= h * 0.25:
-            missed_text_blobs += 1
+        if 20 <= cw <= w * 0.88 and 9 <= ch <= h * 0.25 and (cw / max(1.0, float(ch))) >= 1.2:
+            rects.append((cw * ch, [x, y, x + cw, y + ch]))
+    rects.sort(key=lambda item: item[0], reverse=True)
+    return [r[1] for r in rects]
 
-    return missed_text_blobs >= 2
+
+def count_undecoded_ink_regions(img, boxes):
+    """Detects dark foreground text strokes outside high-confidence decoded boxes (e.g. Hindi lines)."""
+    return len(_find_undecoded_ink_rects(img, boxes)) >= 2
 
 
 def _detect_checkboxes(gray, lines, boxes=None, page_num=1):
@@ -1180,16 +1188,16 @@ def recover_weak_text_regions(img, best_attempt, page_num=1):
     engine = get_rapidocr()
     recovered_count = 0
 
-    for idx in weak_indices[:6]:
+    for idx in weak_indices[:12]:
         b = boxes[idx]
         x1, y1, x2, y2 = b["box"]
-        pad_x = max(8, int((x2 - x1) * 0.12))
-        pad_y = max(6, int((y2 - y1) * 0.25))
+        pad_x = max(10, int((x2 - x1) * 0.14))
+        pad_y = max(8, int((y2 - y1) * 0.28))
         crop = img[max(0, y1 - pad_y) : min(h, y2 + pad_y), max(0, x1 - pad_x) : min(w, x2 + pad_x)]
         if crop.size == 0:
             continue
 
-        # 2x Lanczos + local contrast & sharpening
+        # 2x Lanczos + local contrast & sharpening, plus morphological text-boost fallback
         up = cv2.resize(crop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_LANCZOS4)
         lab = cv2.cvtColor(up, cv2.COLOR_BGR2LAB) if up.ndim == 3 else None
         if lab is not None:
@@ -1199,19 +1207,26 @@ def recover_weak_text_regions(img, best_attempt, page_num=1):
             l_c = cv2.addWeighted(l_c, 1.4, g, -0.4, 0)
             up = cv2.cvtColor(cv2.merge([l_c, a_c, b_c]), cv2.COLOR_LAB2BGR)
 
-        res = engine(up)
-        if res and res.txts and res.scores is not None:
-            joined = " ".join(
-                _clean_rapidocr_token(t, s) for t, s in zip(res.txts, res.scores) if _clean_rapidocr_token(t, s)
-            ).strip()
-            avg_s = float(np.mean([float(s) for s in res.scores])) if len(res.scores) > 0 else 0.0
-            old_txt = str(b.get("text") or "").strip()
-            old_conf = float(b.get("confidence") or 0.0)
-            if joined and avg_s >= old_conf + 0.06 and len(joined) >= max(2, int(len(old_txt) * 0.75)):
-                boxes[idx]["text"] = joined
-                boxes[idx]["confidence"] = round(avg_s, 4)
-                boxes[idx]["recovered"] = True
-                recovered_count += 1
+        candidates = [engine(up), engine(boost_document_text(up)), engine(adaptive_binarize(up))]
+        best_joined = ""
+        best_avg_s = 0.0
+        for res in candidates:
+            if res and res.txts and res.scores is not None:
+                joined = " ".join(
+                    _clean_rapidocr_token(t, s) for t, s in zip(res.txts, res.scores) if _clean_rapidocr_token(t, s)
+                ).strip()
+                avg_s = float(np.mean([float(s) for s in res.scores])) if len(res.scores) > 0 else 0.0
+                if joined and avg_s > best_avg_s:
+                    best_joined = joined
+                    best_avg_s = avg_s
+
+        old_txt = str(b.get("text") or "").strip()
+        old_conf = float(b.get("confidence") or 0.0)
+        if best_joined and best_avg_s >= old_conf + 0.06 and len(best_joined) >= max(2, int(len(old_txt) * 0.75)):
+            boxes[idx]["text"] = best_joined
+            boxes[idx]["confidence"] = round(best_avg_s, 4)
+            boxes[idx]["recovered"] = True
+            recovered_count += 1
 
     if recovered_count == 0:
         return best_attempt, 0
@@ -1226,6 +1241,87 @@ def recover_weak_text_regions(img, best_attempt, page_num=1):
             "avgConfidence": compute_length_weighted_conf(lines),
         },
         recovered_count,
+    )
+
+
+def recover_undecoded_ink_regions(img, best_attempt, page_num=1):
+    """
+    Crops uncovered dark-ink text bands missed by full-page OCR, upscales 2.2x with
+    morphological background subtraction + CLAHE, and merges newly discovered text boxes.
+    """
+    if img is None or img.size == 0 or not best_attempt:
+        return best_attempt, 0
+
+    existing_boxes = [dict(b) for b in (best_attempt.get("boxes") or [])]
+    rects = _find_undecoded_ink_rects(img, existing_boxes)
+    if not rects:
+        return best_attempt, 0
+
+    h, w = img.shape[:2]
+    engine = get_rapidocr()
+    added_count = 0
+
+    for x1, y1, x2, y2 in rects[:12]:
+        pad_x = max(14, int((x2 - x1) * 0.12))
+        pad_y = max(10, int((y2 - y1) * 0.35))
+        cx1 = max(0, x1 - pad_x)
+        cy1 = max(0, y1 - pad_y)
+        cx2 = min(w, x2 + pad_x)
+        cy2 = min(h, y2 + pad_y)
+        crop = img[cy1:cy2, cx1:cx2]
+        if crop.size == 0 or crop.shape[0] < 10 or crop.shape[1] < 16:
+            continue
+
+        scale = 2.2
+        up = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_LANCZOS4)
+        cand_items = []
+        for variant_crop in (boost_document_text(up), adaptive_binarize(up)):
+            res = engine(variant_crop)
+            if not res or res.boxes is None or len(res.boxes) == 0 or not res.txts or res.scores is None:
+                continue
+            for poly, txt, score in zip(res.boxes, res.txts, res.scores):
+                conf = float(score)
+                cleaned = _clean_rapidocr_token(txt, conf)
+                if not cleaned or len(cleaned) < 2 or conf < 0.60:
+                    continue
+                bx = poly_to_bbox(poly)
+                mapped_box = [
+                    max(0, int(round(cx1 + bx[0] / scale))),
+                    max(0, int(round(cy1 + bx[1] / scale))),
+                    min(w, int(round(cx1 + bx[2] / scale))),
+                    min(h, int(round(cy1 + bx[3] / scale))),
+                ]
+                cand_items.append((conf, cleaned, mapped_box))
+
+        cand_items.sort(key=lambda item: item[0], reverse=True)
+        for conf, cleaned, mapped_box in cand_items:
+            if any(_boxes_overlap_horizontally(mapped_box, pb["box"]) for pb in existing_boxes):
+                continue
+            cand_box = {
+                "text": cleaned,
+                "confidence": round(conf, 4),
+                "box": mapped_box,
+                "page": page_num,
+                "recovered": True,
+            }
+            if _row_already_contains_token(existing_boxes, cand_box):
+                continue
+            existing_boxes.append(cand_box)
+            added_count += 1
+
+    if added_count == 0:
+        return best_attempt, 0
+
+    lines, new_boxes = group_boxes_to_lines(existing_boxes, page_num=page_num, img_width=w)
+    return (
+        {
+            **best_attempt,
+            "lines": lines,
+            "boxes": new_boxes,
+            "text": "\n".join(l["text"] for l in lines),
+            "avgConfidence": compute_length_weighted_conf(lines),
+        },
+        added_count,
     )
 
 
@@ -1267,10 +1363,10 @@ def process_image_array(img, page_num=1, temp_dir=None, skip_preproc=False):
             "layout": layout,
         }
 
-    # Bound working image resolution to 2000px long-edge for fast, consistent memory/latency on 12MP+ camera photos
+    # Bound working image resolution to 2400px long-edge so small card/table text remains legible
     h_in, w_in = img.shape[:2]
-    if max(h_in, w_in) > 2000:
-        cap_scale = 2000.0 / float(max(h_in, w_in))
+    if max(h_in, w_in) > 2400:
+        cap_scale = 2400.0 / float(max(h_in, w_in))
         img = cv2.resize(
             img,
             (max(1, int(round(w_in * cap_scale))), max(1, int(round(h_in * cap_scale)))),
@@ -1359,12 +1455,33 @@ def process_image_array(img, page_num=1, temp_dir=None, skip_preproc=False):
             best_variant_img = v_img
 
         word_count = len(re.findall(r"[A-Za-z0-9\u0900-\u097F]{2,}", res["text"]))
-        if idx == 0 and is_crisp_digital and res["avgConfidence"] >= 0.90 and word_count >= 10:
+        has_missed_ink = count_undecoded_ink_regions(v_img, res.get("boxes") or [])
+        if idx == 0 and is_crisp_digital and res["avgConfidence"] >= 0.91 and word_count >= 18 and not has_missed_ink:
             break
-        if is_degraded and idx >= 1 and best_attempt["avgConfidence"] >= 0.945 and word_count >= 14:
+        if is_degraded and idx >= 2 and best_attempt["avgConfidence"] >= 0.95 and word_count >= 20 and not has_missed_ink:
             break
-        if not is_degraded and idx >= 1 and best_attempt["avgConfidence"] >= 0.94 and word_count >= 14:
+        if not is_degraded and idx >= 1 and best_attempt["avgConfidence"] >= 0.945 and word_count >= 18 and not has_missed_ink:
             break
+
+    # If text is still sparse or ink regions remain undecoded, try text_boosted / super_resolved recovery passes
+    tried_variants = {a["variant"] for a in attempts}
+    if best_attempt and best_variant_img is not None:
+        best_words = len(re.findall(r"[A-Za-z0-9\u0900-\u097F]{2,}", best_attempt["text"]))
+        if best_words < 16 or count_undecoded_ink_regions(best_variant_img, best_attempt.get("boxes") or []):
+            for extra_v in ("text_boosted", "super_resolved", "adaptive_binarized"):
+                if extra_v in tried_variants:
+                    continue
+                v_img = render_variant(extra_v, deskewed_img, upscaled_img)
+                res = run_rapidocr_on_image(v_img, page_num=page_num)
+                res["variant"] = extra_v
+                rel = score_attempt_reliability(res)
+                res["reliability"] = rel
+                attempts.append(res)
+                tried_variants.add(extra_v)
+                if rel > best_reliability:
+                    best_reliability = rel
+                    best_attempt = res
+                    best_variant_img = v_img
 
     # Recover missing boxes and upgrade weak detections across same-scale variants
     if best_attempt and len(attempts) > 1:
@@ -1373,12 +1490,16 @@ def process_image_array(img, page_num=1, temp_dir=None, skip_preproc=False):
                 best_attempt = merge_complementary_boxes(best_attempt, alt, page_num=page_num)
                 best_attempt["reliability"] = score_attempt_reliability(best_attempt)
 
-    # Region-level crop recovery for low-confidence text boxes
+    # Region-level crop recovery for low-confidence text boxes and missed dark-ink text bands
     recovered_tokens_count = 0
     if best_attempt and best_variant_img is not None:
-        best_attempt, recovered_tokens_count = recover_weak_text_regions(
+        best_attempt, weak_rec = recover_weak_text_regions(
             best_variant_img, best_attempt, page_num=page_num
         )
+        best_attempt, ink_rec = recover_undecoded_ink_regions(
+            best_variant_img, best_attempt, page_num=page_num
+        )
+        recovered_tokens_count = weak_rec + ink_rec
         best_attempt = _apply_column_reading_order(
             best_attempt, int(best_variant_img.shape[1]), page_num=page_num
         )

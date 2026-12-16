@@ -17,8 +17,8 @@ export const SAMPLE_TEAM_MOCK_RECORDS = [
     documentCategory: 'Identity',
     documentType: 'PAN Card',
     documentNumber: 'PRMPN1001A',
-    holderName: 'Aarav Mehta',
-    dateOfBirth: '15/06/2003',
+    holderName: 'Chirag Sonel',
+    dateOfBirth: '28/09/2007',
     issueDate: '12/01/2022',
     memberGroup: 'Team Member A',
     notes: 'Fictional project team member test PAN record'
@@ -56,7 +56,27 @@ export const SAMPLE_TEAM_MOCK_RECORDS = [
     },
     memberGroup: 'Team Member D',
     notes: 'Fictional project team member test Mark Sheet record'
-  }
+  },
+  {
+    documentCategory: 'Identity',
+    documentType: 'Aadhaar Card',
+    documentNumber: '2572 3814 3868',
+    holderName: 'Ankit Patel',
+    dateOfBirth: '22/09/2002',
+    issueDate: '18/05/2018',
+    memberGroup: 'Team Member B',
+    notes: 'Fictional project team member test Aadhaar record'
+  },
+  {
+documentCategory: 'Identity',
+    documentType: 'Aadhaar Card',
+    documentNumber: '2572 3814 3868',
+    holderName: 'Chirag Sonel',
+    dateOfBirth: '29/09/2007',
+    issueDate: '18/05/2018',
+    memberGroup: 'Team Member B',
+    notes: 'Fictional project team member test Aadhaar record'
+}
 ];
 
 export function seedMockTeamRecords({ createdBy = null } = {}) {

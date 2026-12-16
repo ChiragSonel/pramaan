@@ -87,6 +87,7 @@ export default function ResultsView({
   const [selectedRegionId, setSelectedRegionId] = useState(null);
   const [inspectorTab, setInspectorTab] = useState('text'); // 'text' | 'layout'
   const [showOriginalOcrDiff, setShowOriginalOcrDiff] = useState(false);
+  const [downloadingReport, setDownloadingReport] = useState(false);
 
   // Original + Enhanced preview state
   const [currentPage, setCurrentPage] = useState(1);
@@ -207,12 +208,16 @@ export default function ResultsView({
     );
   }
 
-  const handleDownloadOriginal = async () => {
+  const handleDownloadReport = async () => {
+    if (downloadingReport) return;
+    setDownloadingReport(true);
     try {
-      await api.documents.download(doc.id, doc.name);
-      showToast(`Downloading ${doc.name}...`, 'success');
+      await api.documents.downloadReport(doc.id, doc.name);
+      showToast(`Downloading screening report for ${doc.name}...`, 'success');
     } catch (err) {
-      showToast(err.message || 'Failed to download document', 'error');
+      showToast(err.message || 'Failed to download screening report', 'error');
+    } finally {
+      setDownloadingReport(false);
     }
   };
 
@@ -322,11 +327,16 @@ export default function ResultsView({
 
         <div className="flex items-center gap-3">
           <button
-            onClick={handleDownloadOriginal}
-            className="px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 via-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white font-semibold text-xs shadow-md shadow-indigo-500/20 flex items-center gap-2 transition-all"
+            onClick={handleDownloadReport}
+            disabled={downloadingReport}
+            className="px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 via-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 disabled:opacity-60 text-white font-semibold text-xs shadow-md shadow-indigo-500/20 flex items-center gap-2 transition-all"
           >
-            <Download className="w-4 h-4" />
-            <span>Download File</span>
+            {downloadingReport ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <Download className="w-4 h-4" />
+            )}
+            <span>{downloadingReport ? 'Generating Report...' : 'Download Report'}</span>
           </button>
 
           <button
@@ -459,11 +469,12 @@ export default function ResultsView({
                   <p className="text-xs text-slate-600">{previewError}</p>
                   <button
                     type="button"
-                    onClick={handleDownloadOriginal}
-                    className="px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                    onClick={handleDownloadReport}
+                    disabled={downloadingReport}
+                    className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>Download Original</span>
+                    <span>Download Report</span>
                   </button>
                 </div>
               ) : previewMode === 'compare' && previewUrl && enhancedPreviewUrl ? (
@@ -537,11 +548,16 @@ export default function ResultsView({
 
                 <button
                   type="button"
-                  onClick={handleDownloadOriginal}
-                  className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-[11px] inline-flex items-center gap-1.5 transition-colors"
+                  onClick={handleDownloadReport}
+                  disabled={downloadingReport}
+                  className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-60 text-slate-700 font-semibold text-[11px] inline-flex items-center gap-1.5 transition-colors"
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Download</span>
+                  {downloadingReport ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  <span>{downloadingReport ? 'Generating...' : 'Download Report'}</span>
                 </button>
               </div>
             </div>
@@ -1258,7 +1274,7 @@ export default function ResultsView({
                 </span>
                 {mockMatch?.existenceStatus === 'RECORD FOUND' && mockMatch?.detailStatus && (
                   <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${getMockBadgeClass(mockMatch.detailStatus)}`}>
-                    {mockMatch.detailStatus}
+                    {mockMatch.dataValidAndMatched ? 'DATA VALID & MATCHED' : mockMatch.detailStatus}
                   </span>
                 )}
               </div>
@@ -1278,6 +1294,15 @@ export default function ResultsView({
               </div>
             ) : mockMatch ? (
               <div className="space-y-3">
+                {mockMatch.existenceStatus === 'RECORD FOUND' && mockMatch.dataValidAndMatched && (
+                  <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 font-semibold flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>
+                      Data Valid &amp; Matched — Primary identity fields (Document Number, Name, Date of Birth) and available Issue/Expiry dates match the mock database record.
+                    </span>
+                  </div>
+                )}
+
                 <p className="text-xs text-slate-700 leading-relaxed">
                   {mockMatch.explanation}
                 </p>

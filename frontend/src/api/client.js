@@ -238,6 +238,14 @@ export const api = {
     getById: (id) => apiFetch(`/api/documents/${encodeURIComponent(id)}`),
     download: (id, originalName) =>
       downloadFile(`/api/documents/${encodeURIComponent(id)}/download`, originalName || 'document.pdf'),
+    downloadReport: (id, originalName) => {
+      const base = String(originalName || 'document').replace(/\.[^.]+$/, '');
+      const safeBase = base.replace(/[^a-zA-Z0-9._-]+/g, '_') || 'document';
+      return downloadFile(
+        `/api/documents/${encodeURIComponent(id)}/report`,
+        `PRAMAAN_Report_${safeBase}.pdf`
+      );
+    },
     fetchPreviewPage: async (id, page = 1) => {
       const token = getAuthToken();
       const res = await fetch(

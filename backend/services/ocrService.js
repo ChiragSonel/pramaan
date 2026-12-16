@@ -409,8 +409,30 @@ function hasGenuineDevanagari(text = '', lines = []) {
   return true;
 }
 
+function hasUnmatchedContent(primaryLines, sLine) {
+  const sBox = sLine.box || [0, 0, 0, 0];
+  const sCy = (sBox[1] + sBox[3]) / 2;
+  const sH = Math.max(10, sBox[3] - sBox[1]);
+  const sNorm = String(sLine.text || '').toLowerCase().replace(/[^a-z0-9\u0900-\u097F]+/g, ' ').trim();
+  if (!sNorm) return false;
+
+  for (const pLine of primaryLines) {
+    const pBox = pLine.box || [0, 0, 0, 0];
+    const pCy = (pBox[1] + pBox[3]) / 2;
+    const pH = Math.max(10, pBox[3] - pBox[1]);
+    if (Math.abs(pCy - sCy) <= Math.max(14, Math.max(pH, sH) * 0.75)) {
+      return false;
+    }
+    const pNorm = String(pLine.text || '').toLowerCase().replace(/[^a-z0-9\u0900-\u097F]+/g, ' ').trim();
+    if (pNorm && (pNorm.includes(sNorm) || sNorm.includes(pNorm))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function mergeBilingualResults(primary, secondary) {
-  if (!hasGenuineDevanagari(secondary?.text, secondary?.lines)) return primary;
+  const hasSecHindi = hasGenuineDevanagari(secondary?.text, secondary?.lines);
   if (!primary?.lines?.length) return secondary;
 
   const mergedLines = [];
@@ -422,7 +444,7 @@ function mergeBilingualResults(primary, secondary) {
 
     let bestMatchIdx = -1;
     let bestYDiff = Infinity;
-    for (let i = 0; i < secondary.lines.length; i++) {
+    for (let i = 0; i < (secondary?.lines || []).length; i++) {
       if (usedSecIndices.has(i)) continue;
       const sLine = secondary.lines[i];
       const sCy = (sLine.box[1] + sLine.box[3]) / 2;
@@ -433,7 +455,7 @@ function mergeBilingualResults(primary, secondary) {
       }
     }
 
-    if (bestMatchIdx !== -1) {
+    if (hasSecHindi && bestMatchIdx !== -1) {
       const sLine = secondary.lines[bestMatchIdx];
       usedSecIndices.add(bestMatchIdx);
       const secHindiWords = String(sLine.text || '').match(/[\u0900-\u097F]{2,}/g) || [];
@@ -465,17 +487,23 @@ function mergeBilingualResults(primary, secondary) {
     mergedLines.push(pLine);
   }
 
-  for (let i = 0; i < secondary.lines.length; i++) {
+  for (let i = 0; i < (secondary?.lines || []).length; i++) {
     if (usedSecIndices.has(i)) continue;
     const sLine = secondary.lines[i];
+    const sConf = Number(sLine.confidence || 0);
     const hiWords = String(sLine.text || '').match(/[\u0900-\u097F]{2,}/g) || [];
     const hiChars = hiWords.reduce((a, w) => a + w.length, 0);
-    if (hiWords.length >= 2 && hiChars >= 5 && Number(sLine.confidence || 0) >= 0.58) {
+    const alnumChars = (String(sLine.text || '').match(/[A-Za-z0-9]/g) || []).length;
+
+    const isUsefulHindi = hasSecHindi && hiWords.length >= 2 && hiChars >= 5 && sConf >= 0.58;
+    const isUsefulMissedLatin = alnumChars >= 4 && sConf >= 0.66 && hasUnmatchedContent(primary.lines, sLine);
+
+    if (isUsefulHindi || isUsefulMissedLatin) {
       mergedLines.push(sLine);
     }
   }
 
-  mergedLines.sort((a, b) => a.page - b.page || a.box[1] - b.box[1] || a.box[0] - b.box[0]);
+  mergedLines.sort((a, b) => (a.page || 1) - (b.page || 1) || a.box[1] - b.box[1] || a.box[0] - b.box[0]);
   const totalChars = mergedLines.reduce((acc, l) => acc + Math.max(1, l.text.length), 0) || 1;
   const avgConf = Number(
     (
@@ -637,8 +665,12 @@ export async function runEnhancedOcr(filePath, mimeType, options = {}) {
     }
 
     if (primaryResult && primaryResult.ok) {
-      const hasWeakLine = (primaryResult.boxes || []).some((b) => Number(b.confidence) < 0.74);
+      const hasWeakLine = (primaryResult.boxes || []).some((b) => Number(b.confidence) < 0.76);
       const wordCount = (primaryResult.text || '').split(/\s+/).filter(Boolean).length;
+      const qFlags = primaryResult.quality || {};
+      const degradedWithSparseOrSoftOcr =
+        (qFlags.isBlurry || qFlags.isLowRes || qFlags.hasFadedText || qFlags.hasShadows) &&
+        (wordCount < 24 || Number(primaryResult.avgConfidence || 0) < 0.92);
       const needsSecondary =
         enableSecondary &&
         primaryResult.documentDetection?.isReadableDocument !== false &&
@@ -647,7 +679,8 @@ export async function runEnhancedOcr(filePath, mimeType, options = {}) {
         (Boolean(primaryResult.hasUndecodedRegions) ||
           Number(primaryResult.avgConfidence || 0) < 0.86 ||
           hasWeakLine ||
-          wordCount < 12);
+          wordCount < 12 ||
+          degradedWithSparseOrSoftOcr);
 
       let finalResult = {
         engine: primaryResult.engine || (primaryResult.isPdf ? 'pymupdf_rapidocr' : 'paddleocr_rapidocr'),
@@ -714,17 +747,19 @@ export async function runEnhancedOcr(filePath, mimeType, options = {}) {
             }
           ];
 
-          if (hasGenuineDevanagari(secondaryResult.text, secondaryResult.lines)) {
-            const merged = mergeBilingualResults(finalResult, secondaryResult);
-            finalResult = {
-              ...finalResult,
-              ...merged
-            };
-          } else if (secondaryScore > primaryScore + 2.5) {
+          if (secondaryScore > primaryScore + 2.5) {
             finalResult = {
               ...finalResult,
               ...secondaryResult
             };
+          } else {
+            const merged = mergeBilingualResults(finalResult, secondaryResult);
+            if (merged.lines.length > finalResult.lines.length || hasGenuineDevanagari(secondaryResult.text, secondaryResult.lines)) {
+              finalResult = {
+                ...finalResult,
+                ...merged
+              };
+            }
           }
         }
       }
