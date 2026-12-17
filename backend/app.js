@@ -24,6 +24,17 @@ const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
   .map((o) => o.trim())
   .filter(Boolean);
 
+const DEV_LAN_ORIGIN_RE =
+  /^https?:\/\/(?:localhost|127\.0\.0\.1|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?::\d+)?$/i;
+
+function isOriginAllowed(origin) {
+  if (!origin || allowedOrigins.includes(origin)) return true;
+  if (process.env.NODE_ENV !== 'production' && DEV_LAN_ORIGIN_RE.test(origin)) {
+    return true;
+  }
+  return false;
+}
+
 app.use(
   helmet({
     crossOriginResourcePolicy: { policy: 'cross-origin' }
@@ -33,7 +44,7 @@ app.use(
 app.use(
   cors({
     origin(origin, callback) {
-      if (!origin || allowedOrigins.includes(origin)) {
+      if (isOriginAllowed(origin)) {
         return callback(null, true);
       }
       return callback(new Error('Origin not allowed by CORS'));

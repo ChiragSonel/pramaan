@@ -10,13 +10,16 @@ import {
   Tag,
   Loader2,
   ShieldCheck,
-  AlertTriangle
+  AlertTriangle,
+  Camera
 } from 'lucide-react';
 import { api, normalizeDocument } from '../api/client';
 import { DOCUMENT_TYPE_GROUPS } from '../data/documentTypes';
 
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const ALLOWED_EXT_RE = /\.(pdf|jpe?g|png)$/i;
+const IMAGE_EXT_RE = /\.(jpe?g|png|webp|heic|heif|bmp|gif)$/i;
+const MAX_CAMERA_EDGE = 2200;
 
 function isValidUploadFile(file) {
   if (!file) return 'No file selected';
@@ -27,6 +30,86 @@ function isValidUploadFile(file) {
     return `"${file.name}" exceeds the 10MB file size limit.`;
   }
   return null;
+}
+
+function loadImageElement(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('Unable to decode image'));
+    };
+    img.src = url;
+  });
+}
+
+async function normalizeMobilePhotoIfNeeded(file) {
+  if (!file) return file;
+  const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name || '');
+  if (isPdf) return file;
+
+  const isImage = Boolean(file.type?.startsWith('image/')) || IMAGE_EXT_RE.test(file.name || '');
+  if (!isImage) return file;
+
+  const hasAllowedExt = ALLOWED_EXT_RE.test(file.name || '');
+  if (hasAllowedExt && file.size <= MAX_FILE_BYTES) {
+    return file;
+  }
+
+  let bitmap = null;
+  let imgEl = null;
+  try {
+    let width = 0;
+    let height = 0;
+    if (typeof createImageBitmap === 'function') {
+      bitmap = await createImageBitmap(file);
+      width = bitmap.width;
+      height = bitmap.height;
+    } else {
+      imgEl = await loadImageElement(file);
+      width = imgEl.naturalWidth || imgEl.width;
+      height = imgEl.naturalHeight || imgEl.height;
+    }
+
+    if (!width || !height) return file;
+
+    const scale = Math.min(1, MAX_CAMERA_EDGE / Math.max(width, height));
+    const targetW = Math.max(1, Math.round(width * scale));
+    const targetH = Math.max(1, Math.round(height * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return file;
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.drawImage(bitmap || imgEl, 0, 0, targetW, targetH);
+
+    let blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.9));
+    if (blob && blob.size > 8.5 * 1024 * 1024) {
+      blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.78));
+    }
+    if (!blob) return file;
+
+    const baseName = (file.name || `camera_${Date.now()}`).replace(/\.[^.]+$/, '') || `camera_${Date.now()}`;
+    return new File([blob], `${baseName}.jpg`, {
+      type: 'image/jpeg',
+      lastModified: file.lastModified || Date.now()
+    });
+  } catch {
+    return file;
+  } finally {
+    if (bitmap && typeof bitmap.close === 'function') {
+      bitmap.close();
+    }
+  }
 }
 
 function formatSize(bytes) {
@@ -55,7 +138,9 @@ export default function UploadView({
   const [uploadProgress, setUploadProgress] = useState(0);
 
   const frontInputRef = useRef(null);
+  const frontCameraRef = useRef(null);
   const backInputRef = useRef(null);
+  const backCameraRef = useRef(null);
   const batchInputRef = useRef(null);
 
   useEffect(() => {
@@ -106,23 +191,25 @@ export default function UploadView({
     };
   }, [hasProcessingItem, uploadedFiles, setUploadedFiles, onUploadComplete]);
 
-  const assignSideFile = (side, fileList) => {
+  const assignSideFile = async (side, fileList) => {
     const arr = Array.from(fileList || []);
     if (arr.length === 0) return;
 
     // If user drops 2 files onto Front side together, auto-assign Front + Back
     if (side === 'front' && arr.length >= 2) {
-      const err1 = isValidUploadFile(arr[0]);
-      const err2 = isValidUploadFile(arr[1]);
+      const f1 = await normalizeMobilePhotoIfNeeded(arr[0]);
+      const f2 = await normalizeMobilePhotoIfNeeded(arr[1]);
+      const err1 = isValidUploadFile(f1);
+      const err2 = isValidUploadFile(f2);
       if (err1) return showToast(err1, 'error');
       if (err2) return showToast(err2, 'error');
-      setFrontFile(arr[0]);
-      setBackFile(arr[1]);
+      setFrontFile(f1);
+      setBackFile(f2);
       showToast('Assigned Front and Back sides from your 2 selected files.', 'info');
       return;
     }
 
-    const file = arr[0];
+    const file = await normalizeMobilePhotoIfNeeded(arr[0]);
     const err = isValidUploadFile(file);
     if (err) {
       showToast(err, 'error');
@@ -167,9 +254,10 @@ export default function UploadView({
   };
 
   const handleBatchFiles = async (e) => {
-    const files = Array.from(e.target.files || []);
+    const rawFiles = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!files.length) return;
+    if (!rawFiles.length) return;
+    const files = await Promise.all(rawFiles.map((f) => normalizeMobilePhotoIfNeeded(f)));
     for (const f of files) {
       const err = isValidUploadFile(f);
       if (err) return showToast(err, 'error');
@@ -224,6 +312,7 @@ export default function UploadView({
     file,
     previewUrl,
     inputRef,
+    cameraRef,
     isDrag,
     setDrag,
     onClear
@@ -254,7 +343,18 @@ export default function UploadView({
         ref={inputRef}
         type="file"
         multiple={side === 'front'}
-        accept=".pdf,.jpg,.jpeg,.png"
+        accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"
+        onChange={(e) => {
+          assignSideFile(side, e.target.files);
+          e.target.value = '';
+        }}
+        className="hidden"
+      />
+      <input
+        ref={cameraRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
         onChange={(e) => {
           assignSideFile(side, e.target.files);
           e.target.value = '';
@@ -269,6 +369,15 @@ export default function UploadView({
         </div>
         {file && (
           <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => cameraRef.current?.click()}
+              className="px-2 py-1 rounded-lg border border-indigo-200 bg-indigo-50/70 hover:bg-indigo-100 text-indigo-700 text-[11px] font-semibold inline-flex items-center gap-1"
+              title="Retake with Camera"
+            >
+              <Camera className="w-3 h-3" />
+              <span className="hidden sm:inline">Camera</span>
+            </button>
             <button
               type="button"
               onClick={() => inputRef.current?.click()}
@@ -310,21 +419,42 @@ export default function UploadView({
           </div>
         </div>
       ) : (
-        <button
-          type="button"
-          onClick={() => inputRef.current?.click()}
-          className="flex-1 flex flex-col items-center justify-center text-center py-6 cursor-pointer group"
-        >
-          <div className="w-12 h-12 rounded-2xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600 mb-3 group-hover:scale-105 transition-transform">
-            {side === 'front' ? <UploadCloud className="w-6 h-6" /> : <ImageIcon className="w-6 h-6" />}
+        <div className="flex-1 flex flex-col items-center justify-center text-center py-5 gap-3">
+          <button
+            type="button"
+            onClick={() => inputRef.current?.click()}
+            className="flex flex-col items-center justify-center cursor-pointer group"
+          >
+            <div className="w-12 h-12 rounded-2xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600 mb-2.5 group-hover:scale-105 transition-transform">
+              {side === 'front' ? <UploadCloud className="w-6 h-6" /> : <ImageIcon className="w-6 h-6" />}
+            </div>
+            <span className="text-xs font-bold text-slate-800">
+              Choose or drop {side === 'front' ? 'Front image / PDF' : 'Back image (optional)'}
+            </span>
+            <span className="text-[11px] text-slate-400 mt-0.5">
+              JPG, PNG, or PDF · Max 10MB
+            </span>
+          </button>
+
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => cameraRef.current?.click()}
+              className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold inline-flex items-center gap-1.5 shadow-xs transition-colors"
+            >
+              <Camera className="w-3.5 h-3.5" />
+              <span>Take Photo</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => inputRef.current?.click()}
+              className="px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors"
+            >
+              <UploadCloud className="w-3.5 h-3.5" />
+              <span>Browse Files</span>
+            </button>
           </div>
-          <span className="text-xs font-bold text-slate-800">
-            Click or drop {side === 'front' ? 'Front image / PDF' : 'Back image (optional)'}
-          </span>
-          <span className="text-[11px] text-slate-400 mt-1">
-            JPG, PNG, or PDF · Max 10MB
-          </span>
-        </button>
+        </div>
       )}
     </div>
   );
@@ -384,6 +514,7 @@ export default function UploadView({
             file: frontFile,
             previewUrl: frontPreviewUrl,
             inputRef: frontInputRef,
+            cameraRef: frontCameraRef,
             isDrag: frontDrag,
             setDrag: setFrontDrag,
             onClear: () => setFrontFile(null)
@@ -396,6 +527,7 @@ export default function UploadView({
             file: backFile,
             previewUrl: backPreviewUrl,
             inputRef: backInputRef,
+            cameraRef: backCameraRef,
             isDrag: backDrag,
             setDrag: setBackDrag,
             onClear: () => setBackFile(null)

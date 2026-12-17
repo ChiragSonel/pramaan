@@ -72,7 +72,7 @@ export async function downloadFile(path, fallbackFilename) {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
 export function mapStatusLabel(status) {
