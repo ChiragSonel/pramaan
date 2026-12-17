@@ -68,7 +68,7 @@ export const SAMPLE_TEAM_MOCK_RECORDS = [
     notes: 'Fictional project team member test Aadhaar record'
   },
   {
-documentCategory: 'Identity',
+    documentCategory: 'Identity',
     documentType: 'Aadhaar Card',
     documentNumber: '2572 3814 3868',
     holderName: 'Chirag Sonel',
@@ -76,7 +76,45 @@ documentCategory: 'Identity',
     issueDate: '18/05/2018',
     memberGroup: 'Team Member B',
     notes: 'Fictional project team member test Aadhaar record'
-}
+  },
+    {
+    documentCategory: 'Identity',
+    documentType: 'Aadhaar Card',
+    documentNumber: '3326 1103 5863',
+    holderName: 'Anish Joshi',
+    dateOfBirth: '10/04/2006',
+    issueDate: '26/08/2011',
+    memberGroup: 'Team Member B',
+    notes: 'Fictional project team member test Aadhaar record'
+  },
+  {
+    documentCategory: 'Identity',
+    documentType: 'PAN Card',
+    documentNumber: 'CZUPJ5448N',
+    holderName: 'ramadhir singh',
+    dateOfBirth: '10/04/2006',
+    issueDate: '12/01/2022',
+    memberGroup: 'Team Member A',
+    notes: 'Fictional project team member test PAN record'
+  },
+  { documentCategory: 'Identity',
+    documentType: 'PAN Card',
+    documentNumber: 'IMNPP4023F',
+    holderName: 'Pranjal Patidar',
+    dateOfBirth: '29/09/2006',
+    issueDate: '12/01/2022',
+    memberGroup: 'Team Member A',
+    notes: 'Fictional project team member test PAN record'
+  },
+  {documentCategory: 'Identity',
+    documentType: 'Aadhaar Card',
+    documentNumber: '6877 8997 6121 ',
+    holderName: 'Pranjal Patidar',
+    dateOfBirth: '29/09/2006',
+    issueDate: '26/08/2011',
+    memberGroup: 'Team Member B',
+    notes: 'Fictional project team member test Aadhaar record'
+  }
 ];
 
 export function seedMockTeamRecords({ createdBy = null } = {}) {
